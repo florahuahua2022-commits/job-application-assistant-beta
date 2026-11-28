@@ -22,6 +22,31 @@ _COVERAGE_STOPWORDS = {
 }
 
 
+def _identity_text(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", value.casefold().replace("&", " and ")))
+
+
+def cover_letter_identity_issues(content: str, identity: dict[str, Any]) -> list[dict[str, Any]]:
+    document = _identity_text(content)
+    organisation = str(identity.get("department_full_name") or identity.get("hiring_organisation") or "")
+    fields = (("department_full_name", organisation, True), ("role_title", str(identity.get("role_title") or ""), True),
+              ("position_number", str(identity.get("position_number") or ""), False),
+              ("location", str(identity.get("location") or ""), False))
+    issues = []
+    for field, value, blocking in fields:
+        if not value or _identity_text(value) in document:
+            continue
+        issues.append({
+            "type": "job_identity_missing", "field": field,
+            "severity": "major" if blocking else "advisory",
+            "display_level": "error" if blocking else "advisory", "blocks_release": blocking,
+            "description": f"The cover letter does not preserve the verified {field.replace('_', ' ')}.",
+            "location": "Cover letter identity", "evidence": value,
+            "recommended_action": f"Use the verified {field.replace('_', ' ')} without changing its meaning.",
+        })
+    return issues
+
+
 def _coverage_terms(value: str) -> set[str]:
     return {token for token in re.findall(r"[a-z0-9]+", str(value or "").casefold())
             if len(token) >= 3 and token not in _COVERAGE_STOPWORDS}

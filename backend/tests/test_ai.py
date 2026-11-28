@@ -13,6 +13,72 @@ from app import ai
 
 class GenerateDraftTests(unittest.TestCase):
 
+    def test_resume_reviewer_reuses_second_attempt_for_incomplete_output(self):
+        incomplete = json.dumps({"status": "fail", "issues": [{
+            "type": "unknown", "description": "placeholder", "location": "...",
+            "recommended_action": "n/a",
+        }]})
+        valid = json.dumps({"status": "pass", "issues": []})
+        plan = json.dumps({"selected_evidence": [{"evidence_id": "EV-FICTION"}], "roles": []})
+        with patch.object(ai, "_selection_provider_response", side_effect=[incomplete, valid]) as provider:
+            review = ai.review_tailored_resume("[]", "{}", plan, "Fictional supported draft")
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(review["status"], "pass")
+
+    def test_persistently_incomplete_review_is_pending_non_blocking_warning(self):
+        incomplete = json.dumps({"status": "fail", "issues": [{
+            "type": "unknown", "description": "placeholder", "location": "...",
+            "recommended_action": "n/a",
+        }]})
+        plan = json.dumps({"selected_evidence": [{"evidence_id": "EV-FICTION"}], "roles": []})
+        with patch.object(ai, "_selection_provider_response", return_value=incomplete) as provider:
+            review = ai.review_tailored_resume("[]", "{}", plan, "Fictional supported draft")
+        issues = [issue for row in review["results"] for issue in row["issues"]]
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(review["status"], "pending")
+        self.assertEqual(review["factual_status"], "pending")
+        self.assertEqual([issue["type"] for issue in issues], ["review_output_incomplete"])
+        self.assertFalse(issues[0]["blocks_release"])
+
+    def test_cover_reviewer_reuses_second_attempt_for_incomplete_output(self):
+        incomplete = json.dumps({"status": "fail", "issues": [{"type": "requireme", "description": "placeholder"}]})
+        plan = json.dumps({"priorities": [{"criteria_id": "C-FICTION"}], "selected_evidence": []})
+        with patch.object(ai, "_selection_provider_response", side_effect=[incomplete, '{"status":"pass","issues":[]}']) as provider:
+            review = ai.review_cover_letter("[]", "{}", plan, None, "Fictional letter")
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(review["status"], "pass")
+
+    def test_persistently_incomplete_cover_review_is_one_pending_warning(self):
+        incomplete = json.dumps({"status": "fail", "issues": [{"type": "requireme", "description": "placeholder"}]})
+        plan = json.dumps({"priorities": [{"criteria_id": "C-FICTION"}], "selected_evidence": []})
+        with patch.object(ai, "_selection_provider_response", return_value=incomplete) as provider:
+            review = ai.review_cover_letter("[]", "{}", plan, None, "Fictional letter")
+        issues = [issue for row in review["results"] for issue in row["issues"]]
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(review["status"], "pending")
+        self.assertEqual([issue["type"] for issue in issues], ["review_output_incomplete"])
+        self.assertFalse(issues[0]["blocks_release"])
+
+    def test_cover_review_identity_fields_have_blocking_and_advisory_tiers(self):
+        identity = {"department_full_name": "Department of Fictional Services", "role_title": "Project Officer",
+                    "position_number": "POS-12345", "location": "Example City"}
+        job_model = json.dumps({"job_identity": identity})
+        plan = json.dumps({"priorities": [{"criteria_id": "C-FICTION"}], "selected_evidence": []})
+        with patch.object(ai, "_selection_provider_response", return_value='{"status":"pass","issues":[]}'):
+            blocking = ai.review_cover_letter("[]", job_model, plan, None, "A general application letter.")
+            advisory = ai.review_cover_letter(
+                "[]", job_model, plan, None,
+                "Project Officer, Department of Fictional Services. A supported application letter.",
+            )
+        blocking_issues = [issue for row in blocking["results"] for issue in row["issues"]]
+        advisory_issues = [issue for row in advisory["results"] for issue in row["issues"]]
+        self.assertEqual(blocking["status"], "fail")
+        self.assertEqual({issue["field"] for issue in blocking_issues if issue["blocks_release"]},
+                         {"department_full_name", "role_title"})
+        self.assertEqual(advisory["status"], "pass")
+        self.assertEqual({issue["field"] for issue in advisory_issues}, {"position_number", "location"})
+        self.assertTrue(all(issue["severity"] == "advisory" and not issue["blocks_release"] for issue in advisory_issues))
+
     def test_cover_review_does_not_block_on_required_date_or_partial_priority_omission(self):
         review = {
             "status": "fail",
@@ -74,6 +140,17 @@ class GenerateDraftTests(unittest.TestCase):
         self.assertEqual([item["fix_type"] for item in errors], ["remove", "remove_or_soften"])
         self.assertEqual([item["id"] for item in errors], ["err_1", "err_2"])
 
+    def test_post_repair_validation_uses_review_plan_issues_content_order(self):
+        review = {"status": "pass", "results": [{"criteria_id": "tailored_resume", "status": "pass", "issues": []}]}
+        result = ai.reconcile_resume_structure_findings(
+            review, {"roles": []}, [{
+                "code": "missing_required_section", "message": "A required section is missing.",
+                "blocks_release": True,
+            }], "Fictional repaired resume",
+        )
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["results"][-1]["issues"][0]["description"], "A required section is missing.")
+
     def test_resume_auto_fix_prompt_prefers_removal_and_uses_ckb_only(self):
         errors = [{"id": "err_1", "claim": "Advanced Excel", "issue": "Not in CKB", "fix_type": "remove"}]
         with patch.object(ai, "_openai_draft", return_value="## Professional Summary\nSupported reporting.") as provider:
@@ -103,6 +180,63 @@ class GenerateDraftTests(unittest.TestCase):
         self.assertEqual(reviewer.call_count, 3)
         self.assertEqual(fixer.call_count, 2)
         self.assertEqual(review["generation_status"], "needs_review")
+
+    def test_product_limit_warning_does_not_trigger_repair(self):
+        warning = {"status": "pass", "results": [{"issues": [{
+            "type": "resume_too_long", "severity": "major", "blocks_release": False,
+            "description": "The CV exceeds the product-recommended limit of 750 words.",
+        }]}]}
+        with patch.object(ai, "review_tailored_resume", return_value=warning) as reviewer, patch.object(
+            ai, "auto_fix_tailored_resume"
+        ) as fixer:
+            content, review = ai.repair_tailored_resume("word " * 751, "[]", "{}", "{}")
+
+        self.assertEqual(reviewer.call_count, 1)
+        fixer.assert_not_called()
+        self.assertEqual(review["status"], "pass")
+
+    def test_incomplete_non_blocking_review_does_not_start_repair(self):
+        pending = {"status": "pending", "factual_status": "pending", "quality_status": "pending",
+                   "results": [{"issues": [{"type": "review_output_incomplete", "severity": "advisory",
+                                              "blocks_release": False}]}]}
+        with patch.object(ai, "review_tailored_resume", return_value=pending) as reviewer, patch.object(
+            ai, "auto_fix_tailored_resume"
+        ) as fixer:
+            _content, review = ai.repair_tailored_resume("Fictional draft", "[]", "{}", "{}")
+        self.assertEqual(reviewer.call_count, 1)
+        fixer.assert_not_called()
+        self.assertEqual(review["status"], "pending")
+
+    def test_employer_length_only_repair_runs_once_and_rejects_longer_candidate(self):
+        failed = {"status": "fail", "results": [{"issues": [{
+            "type": "resume_too_long", "severity": "major", "blocks_release": True,
+            "description": "The CV exceeds the employer limit.",
+        }]}]}
+        longer = "word " * 761
+        with patch.object(ai, "review_tailored_resume", return_value=failed) as reviewer, patch.object(
+            ai, "auto_fix_tailored_resume", return_value=longer
+        ) as fixer:
+            content, review = ai.repair_tailored_resume("word " * 760, "[]", "{}", "{}")
+
+        self.assertEqual(content.split(), ["word"] * 760)
+        self.assertEqual(reviewer.call_count, 1)
+        self.assertEqual(fixer.call_count, 1)
+        self.assertEqual(review["telemetry"]["repair_rounds"], 0)
+
+    def test_employer_length_only_repair_accepts_one_shorter_candidate(self):
+        failed = {"status": "fail", "results": [{"issues": [{
+            "type": "resume_too_long", "severity": "major", "blocks_release": True,
+            "description": "The CV exceeds the employer limit.",
+        }]}]}
+        passed = {"status": "pass", "results": [{"issues": []}]}
+        shorter = "word " * 700
+        with patch.object(ai, "review_tailored_resume", side_effect=[failed, passed]) as reviewer, patch.object(
+            ai, "auto_fix_tailored_resume", return_value=shorter
+        ):
+            content, review = ai.repair_tailored_resume("word " * 760, "[]", "{}", "{}")
+        self.assertEqual(len(content.split()), 700)
+        self.assertEqual(reviewer.call_count, 2)
+        self.assertEqual(review["status"], "pass")
 
     def test_resume_repair_returns_early_when_clean(self):
         clean = {"status": "pass", "results": [{"issues": []}]}
@@ -579,7 +713,7 @@ Bachelor of Arts
         self.assertEqual(review["status"], "fail")
         self.assertIn("missing_role_header", {issue["type"] for issue in findings})
 
-    def test_resume_word_ceiling_overrides_ai_pass(self):
+    def test_product_resume_word_ceiling_warns_without_blocking_ai_pass(self):
         content = " ".join(["supported"] * 751)
         plan = {"maximum_words": 750, "selected_evidence": [{"evidence_id": "EV1"}], "roles": []}
 
@@ -587,8 +721,9 @@ Bachelor of Arts
             review = ai.review_tailored_resume("[]", "{}", json.dumps(plan), content)
 
         findings = [issue for result in review["results"] for issue in result["issues"]]
-        self.assertEqual(review["status"], "fail")
+        self.assertEqual(review["status"], "pass")
         self.assertTrue(any("exceeds" in issue["description"] for issue in findings))
+        self.assertTrue(all(not issue["blocks_release"] for issue in findings))
 
     def test_thin_evidence_repetition_reaches_auto_repair_as_supported_issue(self):
         content = """## Professional Summary
@@ -1563,6 +1698,8 @@ November 2017 - January 2019
         prompt = deepseek_call.call_args.args[0]
         self.assertIn("Do not infer a recruiter/client relationship", prompt)
         self.assertIn("use 'Yours faithfully' after a generic salutation", prompt)
+        self.assertIn("verified department full name and role title", prompt)
+        self.assertIn("position number and location", prompt)
         self.assertIn("'Cover Letter: [POSITION TITLE]'", prompt)
         self.assertIn("Include that heading exactly once, after the contact line", prompt)
 

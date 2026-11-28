@@ -3,11 +3,25 @@ import unittest
 from datetime import date
 from types import SimpleNamespace
 
-from app.cover_letter_plan import COVER_LETTER_PLAN_SCHEMA_VERSION, build_cover_letter_plan, cover_letter_contract_issues, cover_letter_evidence_pack, selected_cover_letter_evidence_ids
+from app.cover_letter_plan import COVER_LETTER_PLAN_SCHEMA_VERSION, build_cover_letter_plan, cover_letter_contract_issues, cover_letter_evidence_pack, cover_letter_identity_issues, selected_cover_letter_evidence_ids
 from app.evidence_allocation import build_evidence_allocation
 
 
 class CoverLetterPlanTests(unittest.TestCase):
+    def test_verified_identity_fields_have_tiered_deterministic_findings(self):
+        identity = {"department_full_name": "Department of Fictional Services", "role_title": "Project Officer",
+                    "position_number": "POS-12345", "location": "Example City"}
+        content = "PROJECT OFFICER — DEPARTMENT OF FICTIONAL SERVICES\nI am applying for the role."
+
+        issues = cover_letter_identity_issues(content, identity)
+
+        self.assertEqual({issue["field"] for issue in issues}, {"position_number", "location"})
+        self.assertTrue(all(not issue["blocks_release"] for issue in issues))
+        complete = "Project Officer, Department of Fictional Services, POS 12345, Example City"
+        self.assertEqual(cover_letter_identity_issues(complete, identity), [])
+
+        blocking = cover_letter_identity_issues("Unrelated application", identity)
+        self.assertEqual({issue["field"] for issue in blocking if issue["blocks_release"]}, {"department_full_name", "role_title"})
     def test_structural_employer_and_tense_checks(self):
         ckb = [{"evidence_id": "FIN", "source_section": "Work Experience > Department of Communities > Officer",
                 "time_period": {"end": "Aug 2026"}}]

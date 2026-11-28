@@ -6,6 +6,7 @@ from typing import Any
 JOB_MODEL_SCHEMA_VERSION = "1.0"
 CRITERION_CATEGORIES = {"behaviour", "technical", "knowledge", "qualification", "experience"}
 ANONYMOUS_ORGANISATION_VALUES = {"private", "confidential", "undisclosed", "not disclosed"}
+GENERIC_IDENTITY_VALUES = {"nature", "team", "organisation", "organization", "government"}
 
 
 def _clean(value: str) -> str:
@@ -16,7 +17,17 @@ def _criterion_id(text: str) -> str:
     return f"C{hashlib.sha1(text.lower().encode('utf-8')).hexdigest()[:10].upper()}"
 
 
-def job_identity(text: str, company: str) -> dict[str, Any]:
+def _identity_value(value: str) -> str:
+    value = re.sub(r"^\s*[-*+]\s*", "", value)
+    return _clean(value.replace("*", "")).strip(" :")
+
+
+def _identity_source(text: str, match: re.Match, value: str) -> dict[str, Any]:
+    return {"source_text": match[0].strip(), "source_start": match.start(), "source_end": match.end(),
+            "confidence": "high", "value": value}
+
+
+def job_identity(text: str, company: str, position_title: str = "") -> dict[str, Any]:
     candidates = []
     for match in re.finditer(r"(?im)^\s*(advertiser|recruiter|agency|employer|hiring organi[sz]ation|company)\s*:\s*([^\n]+)", text):
         candidates.append({"name": match[2].strip(), "kind": match[1].lower(), "source_text": match[0].strip(),
@@ -33,12 +44,78 @@ def job_identity(text: str, company: str) -> dict[str, Any]:
                 and c["name"].strip().casefold() not in ANONYMOUS_ORGANISATION_VALUES]
     advertiser = next((c["name"] for c in reliable if c["kind"] in {"advertiser", "recruiter", "agency"}), "")
     hiring = next((c["name"] for c in reliable if c["kind"] in {"employer", "hiring organisation", "hiring organization"}), "")
-    # ponytail: unlabelled prose does not establish an employer/client identity;
-    # retain its exact relationship excerpt for review instead of guessing a department.
-    display = advertiser or hiring or next((c["name"] for c in reliable), "")
+    labelled: dict[str, tuple[str, dict]] = {}
+    conflicts: set[str] = set()
+    labels = {
+        "department": "department_full_name", "agency": "department_full_name",
+        "organisation": "hiring_organisation", "organization": "hiring_organisation",
+        "division": "division", "branch": "branch", "position title": "role_title",
+        "role title": "role_title", "position number": "position_number",
+        "position id": "position_number", "reference": "position_number", "location": "location",
+    }
+    pattern = re.compile(r"(?im)^\s*(?:[-*+]\s*)?(?:\*\*)?([a-z][a-z ]+?)(?:\s*:\s*|\s*:\*\*\s*)([^\n]+)$")
+    header_labels = set()
+    recognised_header_labels = {
+        "region", "department", "agency", "employment type", "closing at", "levels", "branch",
+        "division", "classification", "fte", "position number", "position id", "position title", "role title",
+        "location", "occupation",
+    }
+    for match in pattern.finditer(text):
+        label = _identity_value(match[1]).casefold()
+        if label in recognised_header_labels:
+            header_labels.add(label)
+        field = labels.get(label)
+        value = _identity_value(match[2])
+        if field and value and value.casefold() not in GENERIC_IDENTITY_VALUES:
+            if field in labelled and _identity_value(labelled[field][0]).casefold() != value.casefold():
+                conflicts.add(field)
+            else:
+                labelled[field] = (value, _identity_source(text, match, value))
+    for field in conflicts:
+        labelled.pop(field, None)
+    meaningful = []
+    for line in re.finditer(r"(?m)^[^\r\n]+", text):
+        value = _identity_value(line[0])
+        if value and value not in {"窗体顶端", "窗体底端"}:
+            meaningful.append((line[0], value, line.start(), line.end()))
+    name_pattern = re.compile(
+        r"(?i)(?:(?:Department|Agency|Authority|Commission) of [\w &'’.,()/\-]+|"
+        r"[\w &'’.,()/\-]+ (?:Agency|Authority|Commission))"
+    )
+    department_candidates = []
+    if "department_full_name" in labelled:
+        department_candidates.append(labelled["department_full_name"])
+    company_key = re.sub(r"[^\w]+", " ", company.casefold()).strip()
+    for raw, value, start, end in meaningful[:15]:
+        value_key = re.sub(r"[^\w]+", " ", value.casefold()).strip()
+        if name_pattern.fullmatch(value) and (len(header_labels) >= 2 or (company_key and value_key == company_key)):
+            department_candidates.append((value, {"source_text": raw.strip(), "source_start": start,
+                                                  "source_end": end, "confidence": "high", "value": value}))
+    unique_departments = {re.sub(r"[^\w]+", " ", value.casefold()).strip(): (value, source)
+                          for value, source in department_candidates}
+    if len(unique_departments) > 1:
+        conflicts.add("department_full_name")
+        labelled.pop("department_full_name", None)
+    elif unique_departments:
+        labelled["department_full_name"] = next(iter(unique_departments.values()))
+    if position_title and "role_title" not in labelled and "role_title" not in conflicts:
+        match = re.search(re.escape(position_title.strip()), text, re.I)
+        if match:
+            labelled["role_title"] = (position_title.strip(), _identity_source(text, match, position_title.strip()))
+    department = labelled.get("department_full_name", ("", {}))[0]
+    hiring = department or labelled.get("hiring_organisation", (hiring, {}))[0] or hiring
+    display = department or hiring or advertiser or next((c["name"] for c in reliable), "")
+    fields = {key: value for key, (value, _source) in labelled.items()}
+    sources = {key: source for key, (_value, source) in labelled.items()}
     return {"advertiser": advertiser, "hiring_organisation": hiring,
             "recruitment_relationship": relationship[0].strip() if relationship else "",
             "organisation_display_name": display, "name_candidates": candidates,
+            "department_full_name": department, "division": fields.get("division", ""),
+            "branch": fields.get("branch", ""),
+            "position_number": fields.get("position_number", ""),
+            "role_title": fields.get("role_title", ""), "location": fields.get("location", ""),
+            "field_sources": sources,
+            "identity_warnings": sorted(conflicts),
             "selection_reason": "Use the explicit recruiter or employer name; otherwise use a name present in the advertisement." if display else "No reliable name; use a neutral greeting until confirmed."}
 
 
@@ -271,7 +348,7 @@ def build_job_model(
         "schema_version": JOB_MODEL_SCHEMA_VERSION,
         "position_title": position_title.strip(),
         "organisation": company.strip(),
-        "job_identity": job_identity(job_description, company),
+        "job_identity": job_identity(job_description, company, position_title),
         "advertised_skill_tags": tags,
         "role_summary": _clean(job_description)[:800],
         "organisation_context": _organisation_context(job_description, company),
@@ -288,6 +365,17 @@ def validate_job_model(model: dict[str, Any]) -> list[str]:
         errors.append("Unsupported Job Model schema version.")
     if model.get("limit_scope") not in {"per_criteria", "total", "unspecified"}:
         errors.append("Invalid limit_scope.")
+    identity = model.get("job_identity") or {}
+    for field in ("department_full_name", "division", "branch", "position_number", "role_title", "location"):
+        value = str(identity.get(field) or "")
+        if not value:
+            continue
+        source = (identity.get("field_sources") or {}).get(field) or {}
+        excerpt = str(source.get("source_text") or "")
+        start, end = source.get("source_start"), source.get("source_end")
+        if (not excerpt or not isinstance(start, int) or not isinstance(end, int) or start < 0 or end < start
+                or re.sub(r"[^\w]+", " ", value.casefold()).strip() not in re.sub(r"[^\w]+", " ", excerpt.casefold()).strip()):
+            errors.append(f"Job identity field {field} has no exact source.")
     for index, criterion in enumerate(model.get("criteria") or [], start=1):
         if criterion.get("criteria_type") not in {"essential", "desirable", "inferred"}:
             errors.append(f"Criterion {index} has an invalid criteria_type.")

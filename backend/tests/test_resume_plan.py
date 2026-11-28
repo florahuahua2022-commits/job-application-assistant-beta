@@ -758,6 +758,27 @@ Jan 2010 - Dec 2010"""
         invalid = validate_resume_content("## Professional Summary\n" + " ".join(["word"] * 751), plan, ["EV2"])
         self.assertEqual({issue["code"] for issue in invalid["issues"]}, {"missing_required_section", "resume_too_long", "unselected_evidence_used"})
 
+    def test_product_word_limit_is_non_blocking_and_employer_limit_retains_source(self):
+        content = "## Professional Summary\n" + " ".join(["word"] * 751)
+        product = validate_resume_content(content, {
+            "maximum_words": 750, "maximum_words_source": "product_default",
+            "required_sections": [], "selected_evidence": [],
+        }, [])
+        issue = product["issues"][0]
+        self.assertFalse(issue["blocks_release"])
+        self.assertEqual(issue["severity"], "major")
+        self.assertIn("product-recommended limit of 750 words", issue["message"])
+        self.assertIn("Do not add new content", issue["recommended_action"])
+
+        employer = validate_resume_content(content, {
+            "maximum_words": 600, "maximum_words_source": "employer_explicit",
+            "maximum_words_source_text": "Resume: maximum 600 words.",
+            "required_sections": [], "selected_evidence": [],
+        }, [])["issues"][0]
+        self.assertTrue(employer["blocks_release"])
+        self.assertIn("600", employer["message"])
+        self.assertEqual(employer["source_text"], "Resume: maximum 600 words.")
+
 
 if __name__ == "__main__":
     unittest.main()
