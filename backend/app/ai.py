@@ -16,10 +16,11 @@ from .evidence_matcher import matched_evidence_pack, normalise_match_result, val
 from .government_writing_rules import government_writing_rules
 from .selection_logic import hard_validate_response
 from .reviewer import normalise_review_result, validate_review_result
-from .reviewer_core import normalise_document_review, normalise_finding, reconcile_review_grounding
+from .reviewer_core import (mark_review_incomplete, normalise_document_review, normalise_finding,
+                            reconcile_review_grounding, review_issue_is_complete, review_output_is_complete)
 from .resume_plan import _contains_identity, _normalise_identity_text, deduplicate_resume_skills, repair_missing_timeline, repair_resume_role_blocks, repair_thin_evidence_repetition, resume_evidence_pack, evaluate_resume_quality, validate_resume_content
 from .applicant_profile import availability_issues, confirmed_availability_wording, profile_availability_from_prompt
-from .cover_letter_plan import COVER_LETTER_FACT_RULES, cover_letter_contract_issues, cover_letter_evidence_pack
+from .cover_letter_plan import COVER_LETTER_FACT_RULES, cover_letter_contract_issues, cover_letter_evidence_pack, cover_letter_identity_issues
 
 
 EVIDENCE_STOP_WORDS = {
@@ -1159,12 +1160,25 @@ Use pass with an empty issues array when there is no material issue."""
     for attempt in range(2):
         try:
             raw = _json_object(_selection_provider_response(prompt + (f"\n\nPrevious validation error: {last_error}" if last_error else "")))
+            incomplete = not review_output_is_complete(raw)
+            if incomplete and attempt == 0:
+                raise ValueError("Reviewer response contains incomplete findings.")
+            if incomplete:
+                raw["issues"] = [issue for issue in raw.get("issues") or [] if review_issue_is_complete(issue)]
             availability_value = profile_availability_from_prompt(applicant_profile)
             raw["issues"] = list(raw.get("issues") or []) + contract_issues + availability_issues(content, availability_value)
             result = normalise_document_review(raw, "cover_letter")
             result = reconcile_review_grounding(result, content)
             result = reconcile_availability_findings(result, confirmed_availability_wording(availability_value))
             result = reconcile_cover_letter_plan_findings(result, plan)
+            identity_issues = cover_letter_identity_issues(content, job_model.get("job_identity") or {})
+            if identity_issues:
+                row = result.setdefault("results", [{"criteria_id": "cover_letter", "status": "pass", "issues": []}])[0]
+                row.setdefault("issues", []).extend(identity_issues)
+                row["status"] = "fail" if any(issue.get("blocks_release") for issue in row["issues"]) else row.get("status", "pass")
+                result["status"] = "fail" if any(item.get("status") == "fail" for item in result["results"]) else result.get("status", "pass")
+            if incomplete:
+                result = mark_review_incomplete(result)
             result["telemetry"] = {"reviewer_retries": attempt}
             return result
         except (OpenAIError, ValueError) as error:
@@ -1370,6 +1384,11 @@ Use pass with an empty issues array when there is no material issue."""
     for attempt in range(2):
         try:
             raw = _json_object(_selection_provider_response(prompt + (f"\n\nPrevious validation error: {last_error}" if last_error else "")))
+            incomplete = not review_output_is_complete(raw)
+            if incomplete and attempt == 0:
+                raise ValueError("Reviewer response contains incomplete findings.")
+            if incomplete:
+                raw["issues"] = [issue for issue in raw.get("issues") or [] if review_issue_is_complete(issue)]
             availability_value = profile_availability_from_prompt(applicant_profile)
             raw["issues"] = list(raw.get("issues") or []) + evaluate_resume_quality(content, plan)["issues"] + availability_issues(content, availability_value)
             result = normalise_document_review(raw, "tailored_resume", content=content, ckb=ckb, plan=plan)
@@ -1383,6 +1402,8 @@ Use pass with an empty issues array when there is no material issue."""
             )
             result = reconcile_resume_requirement_gaps(result, plan)
             result = deduplicate_review_findings(result)
+            if incomplete:
+                result = mark_review_incomplete(result)
             result["telemetry"] = {"reviewer_retries": attempt}
             return result
         except (OpenAIError, ValueError) as error:
@@ -1567,14 +1588,22 @@ def reconcile_resume_structure_findings(
         ]
         result["status"] = "fail" if any(issue.get("blocks_release") for issue in result["issues"]) else "pass"
     if validation_issues:
+        converted = []
+        for issue in validation_issues:
+            structural = issue["code"] in ROLE_STRUCTURE_TYPES
+            converted.append({
+                "type": issue["code"] if structural or issue["code"] == "resume_too_long" else "evidence_mismatch",
+                "severity": issue.get("severity") or ("critical" if structural else "major"),
+                "display_level": issue.get("display_level") or ("error" if issue.get("blocks_release", True) else "warning"),
+                "blocks_release": issue.get("blocks_release", True),
+                "description": issue["message"], "evidence": issue.get("source_text") or "Authoritative Resume Plan",
+                "location": "Resume structure",
+                "recommended_action": issue.get("recommended_action") or "Restore the required headings and role order from the plan.",
+            })
         review.setdefault("results", []).append({
-            "criteria_id": "resume_structure", "status": "fail", "issues": [
-                {"type": issue["code"] if issue["code"] in ROLE_STRUCTURE_TYPES else "evidence_mismatch",
-                 "severity": "critical" if issue["code"] in ROLE_STRUCTURE_TYPES else "major", "blocks_release": True,
-                 "description": issue["message"], "evidence": "Authoritative Resume Plan",
-                 "location": "Resume structure", "recommended_action": "Restore the required headings and role order from the plan."}
-                for issue in validation_issues
-            ], "recommendation": "Repair this draft using its saved Resume Plan.",
+            "criteria_id": "resume_structure",
+            "status": "fail" if any(issue["blocks_release"] for issue in converted) else "pass",
+            "issues": converted, "recommendation": "Repair this draft using its saved Resume Plan.",
         })
     review["status"] = "fail" if any(result.get("status") == "fail" for result in review.get("results") or []) else "pass"
     return review
@@ -1585,11 +1614,13 @@ def classify_resume_review_errors(review: dict) -> list[dict]:
     errors = []
     for result in review.get("results") or []:
         for issue in result.get("issues") or []:
-            if issue.get("severity") == "advisory" or issue.get("type") == "style_only":
+            if not issue.get("blocks_release", issue.get("severity") != "advisory") or issue.get("type") == "style_only":
                 continue
             description = str(issue.get("description") or "")
             lowered = description.lower()
-            if issue.get("type") in {"role_order_mismatch", "omitted_role_expanded"}:
+            if issue.get("type") == "resume_too_long":
+                fix_type = "compress_or_delete"
+            elif issue.get("type") in {"role_order_mismatch", "omitted_role_expanded"}:
                 fix_type = issue["type"]
             else:
                 partial_support = issue.get("type") == "unsupported_inference" or any(marker in lowered for marker in (
@@ -1675,6 +1706,7 @@ APPLICANT PROFILE DECLARATIONS (ground truth only for personal declarations; pre
 ---
 
 Rules:
+- For fix_type "compress_or_delete", only merge overlapping bullets or delete lower-priority detail. Do not add content.
 - For fix_type "restore_supported_detail", restore the identified omitted fact from selected source_text, preserving its responsibility level.
 - Preserve all correct actions, tools and scope; do not delete whole cases to make errors disappear.
 - A null max_bullets is unlimited, not zero or one.
@@ -1736,17 +1768,30 @@ def _repair_document(content, review_content, repair_content, max_rounds):
     """Retain every attempt and select the least problematic reviewed draft."""
     versions = []
     best = None
+    length_repairs = 0
     for round_number in range(min(max(max_rounds, 0), 2) + 1):
         review = review_content(content)
         findings = [issue for result in review.get("results") or [] for issue in result.get("issues") or []
-                    if issue.get("severity") != "advisory" and issue.get("type") != "style_only"]
+                    if issue.get("blocks_release", issue.get("severity") != "advisory") and issue.get("type") != "style_only"]
         score = (review.get("status") != "pass", sum(item.get("severity") == "critical" for item in findings), len(findings))
         versions.append({"round": round_number, "content": content, "review": dict(review)})
         if best is None or score < best[0]:
             best = (score, content, dict(review), round_number)
-        if review.get("status") == "pass" or round_number == min(max(max_rounds, 0), 2):
+        if review.get("status") == "pass" or not findings or round_number == min(max(max_rounds, 0), 2):
             break
-        content = repair_content(content, review)
+        length_only = bool(findings) and all(item.get("type") == "resume_too_long" for item in findings)
+        if length_only and length_repairs >= 1:
+            break
+        candidate = repair_content(content, review)
+        if length_only:
+            length_repairs += 1
+            before_words = len(re.findall(r"\b[\w'-]+\b", content, re.UNICODE))
+            after_words = len(re.findall(r"\b[\w'-]+\b", candidate, re.UNICODE))
+            before_bullets = len(re.findall(r"(?m)^\s*[-*+]\s+", content))
+            after_bullets = len(re.findall(r"(?m)^\s*[-*+]\s+", candidate))
+            if after_words > before_words or after_bullets > before_bullets:
+                break
+        content = candidate
     _, chosen, result, chosen_round = best
     result["versions"] = versions
     result["selected_round"] = chosen_round
@@ -1907,7 +1952,7 @@ def generate_draft(
         raise ValueError("AI_PROVIDER must be either 'openai' or 'deepseek'.")
     task = {
         "tailored_resume": "Curate a clean ATS-friendly CV according to the deterministic RESUME CURATION PLAN. Use this layout: applicant name as the first plain line; then location, phone and email on one line, with LinkedIn or work rights only when supplied; then '## Professional Summary', '## Key Skills', '## Work Experience', without a default References section. Write a 3-4 line summary, concise bullet Key Skills, then reverse-chronological roles. Begin each role with '### [Job Title]', followed by employer/location and reliable dates on one line, then action-led bullets. Add '## Education & Qualifications', '## Certifications & Training', '## Technical Skills' or '## Additional Information' only when the Master Resume or Applicant Profile contains the corresponding facts; never add a blank section, placeholder or inferred item. Put a 'Key Achievement:' bullet beneath a role only when a genuine outcome is supplied. Omit References unless explicitly requested by the employer or user. Omit availability from the Summary. Deduplicate identical Key Skills and Technical Skills; Technical Skills must contain only confirmed systems and tools. Never upgrade vendor coordination to Contract Management. The plan's role order, display_period, curation actions, evidence framing, selected IDs and max_bullets ceilings are authoritative. Show each reliable display_period exactly and preserve role order; never reorder roles by relevance, promote a compressed role, fill unused bullet capacity, use omitted evidence, present adjacent evidence as direct experience, or manufacture JD alignment for continuity_only evidence. A role may have zero bullets. Treat the selected CKB evidence as the only source for employment bullets. Turn responsibility into concise action-led bullets and include context only where it clarifies scope. Use a supplied exact result or rough range when available; when result is blank or marked unavailable, describe only the supported actions, objects and scope; do not invent even a qualitative outcome. Use present tense only when CKB source_text explicitly identifies the role as current/present/ongoing or gives an open-ended date range; otherwise do not claim current employment. Keep original employers, titles and dates truthful. Do not use tables, columns, graphics, first-person pronouns, selection criteria, reviewer notes or match scores. CRITICAL CONSTRAINT: Every factual claim (dates, tenure, tools/software, skills, employer names, policies and frameworks) must be directly traceable to CKB source_text. Never infer duration without explicit dates; never name tools that do not literally appear; never infer policies, procedures, government requirements or recordkeeping requirements from a government employer; never upgrade vague terms into formal ones; never repeat JD wording as a proven skill unless source_text independently supports it; when uncertain, use source_text's own weaker wording. Personal declarations must not exceed the exact Applicant Profile specificity; if it says 'permanent resident' without a country, never add a country name. After the submission-ready CV, add exactly one machine-readable line: <!-- GENERATION_META {\"used_experiences\":[\"evidence-id\"],\"closing_styles\":[]} -->. Every evidence ID must exist in RESUME CURATION PLAN selected_evidence.",
-        "cover_letter": "Write a concise cover letter within the employer's page limit. Use this layout: applicant name; location, email and phone on one line; 'Cover Letter: [POSITION TITLE]'; organisation and written date on one line; greeting; three focused body paragraphs; closing; applicant name, phone and email. Include that heading exactly once, after the contact line. This letter must work as a standalone companion to the CV even when no selection criteria document exists. Develop two or three relevant capabilities using selected concrete cases: what you did, for whom or in what context, and how that supported action, object, tool or scope relates to a separately identified advertised priority. Keep the applicant side of that comparison within the selected CKB wording and responsibility level. Aim for 250–400 words when the source supports it; employer limits take priority and sparse material may be shorter. When evidence IDs were detailed in selection criteria, reframe their supported details around the letter's priorities; do not copy their wording or duplicate the complete response. Follow only the COVER LETTER PLAN priorities; when Selection Criteria is embedded, address its explicit criteria naturally in the same body paragraphs rather than adding a separate response section. Explain relevance by pairing a supported applicant fact with a neutral advertised fact; neither side may be used to expand the other. Discuss what the work means to the candidate or claim alignment with values only when the Applicant Profile contains an explicit motivation that supports those statements. If motivation is absent or 'Not provided', do not invent purpose, values, enthusiasm or desired contribution. Use the supplied organisation mission/values as advertised context only, not as the candidate's beliefs. If the JD mentions roster/shift work, medical checks, right to work, police clearance or a licence, add a brief factual confirmation paragraph at the end, confirming only facts present in the evidence. Begin with the supplied date. Use 'Yours sincerely' only for a named addressee; use 'Yours faithfully' after a generic salutation. After the submission-ready letter, add exactly one machine-readable line: <!-- GENERATION_META {\"used_experiences\":[\"evidence-id\"],\"closing_styles\":[]} -->.",
+        "cover_letter": "Write a concise cover letter within the employer's page limit. Use this layout: applicant name; location, email and phone on one line; 'Cover Letter: [POSITION TITLE]'; organisation and written date on one line; greeting; three focused body paragraphs; closing; applicant name, phone and email. Include that heading exactly once, after the contact line. Use the verified department full name and role title in the body; include the position number and location when they are verified. This letter must work as a standalone companion to the CV even when no selection criteria document exists. Develop two or three relevant capabilities using selected concrete cases: what you did, for whom or in what context, and how that supported action, object, tool or scope relates to a separately identified advertised priority. Keep the applicant side of that comparison within the selected CKB wording and responsibility level. Aim for 250–400 words when the source supports it; employer limits take priority and sparse material may be shorter. When evidence IDs were detailed in selection criteria, reframe their supported details around the letter's priorities; do not copy their wording or duplicate the complete response. Follow only the COVER LETTER PLAN priorities; when Selection Criteria is embedded, address its explicit criteria naturally in the same body paragraphs rather than adding a separate response section. Explain relevance by pairing a supported applicant fact with a neutral advertised fact; neither side may be used to expand the other. Discuss what the work means to the candidate or claim alignment with values only when the Applicant Profile contains an explicit motivation that supports those statements. If motivation is absent or 'Not provided', do not invent purpose, values, enthusiasm or desired contribution. Use the supplied organisation mission/values as advertised context only, not as the candidate's beliefs. If the JD mentions roster/shift work, medical checks, right to work, police clearance or a licence, add a brief factual confirmation paragraph at the end, confirming only facts present in the evidence. Begin with the supplied date. Use 'Yours sincerely' only for a named addressee; use 'Yours faithfully' after a generic salutation. After the submission-ready letter, add exactly one machine-readable line: <!-- GENERATION_META {\"used_experiences\":[\"evidence-id\"],\"closing_styles\":[]} -->.",
         "selection_criteria": "Respond separately to every supplied criterion. Every response must follow a natural Situation–Task–Action–Result flow without printing S/T/A/R labels. Use only MATCHED RESUME EVIDENCE. Never treat the JD as proof of applicant experience. Use only results supplied by the user; never invent a number. When no result metric was supplied, use a qualitative outcome only if explicitly supported; otherwise describe the action and scope without claiming a result. If evidence is insufficient, state the transferable evidence conservatively instead of inventing a story. End each criterion with one of four approaches—A value alignment, B next action/willingness, C transferable capability, D personal work style—and never use the same approach more than once in this generation. After the submission-ready text, add exactly one machine-readable line: <!-- GENERATION_META {\"used_experiences\":[\"evidence-id\"],\"closing_styles\":[\"A\"]} -->. Every evidence ID must exist in MATCHED RESUME EVIDENCE.",
         "ats_analysis": "List key JD keywords as Covered, Missing, or Evidence needed, with a transparent qualitative match assessment.",
     }.get(document_type)

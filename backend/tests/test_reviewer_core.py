@@ -7,6 +7,7 @@ from app.reviewer_core import (
     normalise_document_review,
     normalise_finding,
     reconcile_review_grounding,
+    review_output_is_complete,
 )
 
 
@@ -38,6 +39,27 @@ class SharedReviewerCoreTests(unittest.TestCase):
         self.assertEqual(finding["severity"], "major")
         self.assertTrue(finding["blocks_release"])
         self.assertIn("personal_preference", finding["description"])
+
+    def test_placeholder_reviewer_issue_is_incomplete_but_unknown_complete_type_fails_closed(self):
+        self.assertFalse(review_output_is_complete({"issues": [{
+            "type": "unknown", "description": "placeholder", "location": "...",
+            "recommended_action": "n/a",
+        }]}))
+        self.assertTrue(review_output_is_complete({"issues": [{
+            "type": "new_complete_type", "description": "A concrete defect is present.",
+            "location": "Opening paragraph", "recommended_action": "Remove the concrete defect.",
+        }]}))
+        self.assertFalse(review_output_is_complete({"issues": [{
+            "type": "requireme", "description": "placeholder",
+        }]}))
+
+    def test_incomplete_system_warning_stays_non_blocking_when_normalised(self):
+        finding = normalise_finding({
+            "type": "review_output_incomplete", "description": "The automatic review was incomplete.",
+            "location": "Document review", "recommended_action": "Retry the review.",
+        })
+        self.assertEqual((finding["severity"], finding["display_level"], finding["blocks_release"]),
+                         ("advisory", "warning", False))
 
     def test_document_review_does_not_fail_for_style_only_feedback(self):
         result = normalise_document_review({"status": "fail", "issues": [

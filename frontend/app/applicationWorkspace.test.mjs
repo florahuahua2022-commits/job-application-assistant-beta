@@ -47,3 +47,9 @@ test("document details identify requirements and source without claiming Evidenc
 test("unresolved document requirements expose the format correction path", () => {
   assert.match(documentCard, /<details className="requirementsSource documentDetails" open=\{requirementsHasUnknown\(applicationRequirements\) \|\| isEditingRequirements\}>/);
 });
+
+test("pending document review is displayed as incomplete and cannot enable apply", () => {
+  assert.match(page, /\["pending", "provider_failed"\]\.includes\(activeReviewer\.status\).*check incomplete/);
+  assert.match(page, /disabled=\{!releaseChecklist\?\.ready\}[^>]*>Download &amp; Apply/);
+  assert.doesNotMatch(page, /activeReviewer\.status === "pending"[^\n]{0,200}review complete/);
+});

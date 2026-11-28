@@ -44,8 +44,9 @@ export function groupReviewFindings(findings: ReviewFinding[]) {
     const key = [finding.document_type, finding.document_id, finding.type || finding.code, text.toLowerCase().replace(/\s+/g, " "), finding.location, finding.evidence].join("|");
     if (seen.has(key)) continue;
     seen.add(key);
-    const level = finding.display_level === "warning" ? "warning"
-      : finding.blocks_release || ["critical", "major", "error"].includes(finding.severity || "") ? "error"
+    const level = finding.blocks_release ? "error"
+      : finding.display_level === "warning" ? "warning"
+      : ["critical", "major", "error"].includes(finding.severity || "") ? "error"
       : finding.severity === "advisory" ? "advisory" : "warning";
     groups[level].push({ ...finding, text });
   }

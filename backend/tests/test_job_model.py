@@ -4,6 +4,61 @@ from app.job_model import build_job_model, parse_word_limits, validate_job_model
 
 
 class SharedJobModelTests(unittest.TestCase):
+    REALISTIC_HEADER = """**Fictional Role Title**
+
+- **Region:**Example Region
+
+- **Department of Fictional Parks, Wildlife and Tourism**
+
+- **Employment type:**Fixed Term - Full Time
+
+- **Closing at:**Jan 01 2030 - 12:00 AWST
+
+- **Levels:**Level 4
+
+- **Branch:**Example Branch
+
+- **Division:**Nature-Based Fictional Division
+
+- **Classification:**Example, Level 4
+
+- **FTE:**1.0
+
+- **Position number:**FIC1234567
+
+- **Location:**Example Suburb, Example Region
+
+- **Occupation:**Example Occupation
+
+All salary information is exclusive of superannuation unless otherwise stated"""
+
+    def test_realistic_markdown_header_extracts_clean_valid_identity(self):
+        model = build_job_model(self.REALISTIC_HEADER, None, "Fictional Role Title", "")
+        identity = model["job_identity"]
+        self.assertEqual(identity["department_full_name"], "Department of Fictional Parks, Wildlife and Tourism")
+        self.assertEqual(identity["division"], "Nature-Based Fictional Division")
+        self.assertEqual(identity["branch"], "Example Branch")
+        self.assertEqual(identity["position_number"], "FIC1234567")
+        self.assertEqual(identity["location"], "Example Suburb, Example Region")
+        self.assertEqual(identity["role_title"], "Fictional Role Title")
+        self.assertFalse(any("*" in identity[field] for field in (
+            "department_full_name", "division", "branch", "position_number", "location", "role_title",
+        )))
+        self.assertEqual(validate_job_model(model), [])
+
+    def test_two_unlabelled_department_candidates_are_not_guessed(self):
+        text = self.REALISTIC_HEADER.replace(
+            "- **Employment type:**Fixed Term - Full Time",
+            "- **Department of Fictional Water and Forests**\n\n- **Employment type:**Fixed Term - Full Time",
+        )
+        identity = build_job_model(text, None, "Fictional Role Title", "")["job_identity"]
+        self.assertEqual(identity["department_full_name"], "")
+        self.assertIn("department_full_name", identity["identity_warnings"])
+
+    def test_saved_role_title_absent_from_source_is_not_selected(self):
+        identity = build_job_model(self.REALISTIC_HEADER, None, "Different Fictional Role", "")["job_identity"]
+        self.assertEqual(identity["role_title"], "")
+
     def test_parses_explicit_criteria_categories_and_per_criterion_limit(self):
         criteria = """Selection Criteria
 1. Demonstrated experience coordinating projects and stakeholder reporting.
@@ -134,6 +189,44 @@ Trust & Respect – We communicate openly and honour our commitments.
             "Experience in construction or mining (preferred).",
             "Project and site administration experience across capital projects.",
         ])
+
+    def test_extracts_structured_identity_from_realistic_markdown_labels(self):
+        jd = """窗体顶端
+**Department of Fictional Natural Assets**
+- **Position number:**POS-12345
+Position title:Executive Support Officer
+Division:Nature-Based Tourism Division
+Location:Example City
+窗体底端
+Coordinate fictional administrative services.
+"""
+
+        identity = build_job_model(jd, None, "Executive Support Officer", "")['job_identity']
+
+        self.assertEqual(identity['department_full_name'], 'Department of Fictional Natural Assets')
+        self.assertEqual(identity['position_number'], 'POS-12345')
+        self.assertEqual(identity['role_title'], 'Executive Support Officer')
+        self.assertEqual(identity['division'], 'Nature-Based Tourism Division')
+        self.assertEqual(identity['location'], 'Example City')
+        self.assertNotIn('窗体', str(identity))
+        self.assertEqual(validate_job_model(build_job_model(jd, None, "Executive Support Officer", "")), [])
+
+    def test_unlabelled_department_name_allows_comma_parentheses_and_slash(self):
+        jd = """**Department of Fictional Parks, Wildlife and Tourism (North/West)**
+Position number:POS-34567
+Position title:Fictional Services Officer
+"""
+        identity = build_job_model(jd, None, "Fictional Services Officer", "")["job_identity"]
+        self.assertEqual(identity["department_full_name"],
+                         "Department of Fictional Parks, Wildlife and Tourism (North/West)")
+
+    def test_conflicting_identity_values_are_not_guessed(self):
+        model = build_job_model(
+            "Position number:POS-11111\nPosition number:POS-22222\nPosition title:Fictional Officer",
+            None, "Fictional Officer", "",
+        )
+        self.assertEqual(model["job_identity"]["position_number"], "")
+        self.assertIn("position_number", model["job_identity"]["identity_warnings"])
 
 
 if __name__ == "__main__":
