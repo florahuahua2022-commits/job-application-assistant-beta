@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, update
 from sqlmodel import Session, delete, select
-from .ai import AIServiceError, EVIDENCE_MATCH_PROMPT_VERSION, EvidenceMatchCompletenessError, EvidenceMatchDiagnosticError, build_evidence_pack, configured_evidence_match_contract, evidence_error_detail, evidence_match_max_tokens, evidence_match_run_telemetry, generate_draft, generate_selection_criteria_bundle, match_evidence_batch, provider_response_telemetry, repair_cover_letter, repair_selection_criteria_bundle, repair_tailored_resume, reset_evidence_match_run_telemetry, review_application_pack, review_cover_letter, review_selection_criteria_batch, review_tailored_resume, safe_evidence_log
+from .ai import AIServiceError, EVIDENCE_MATCH_PROMPT_VERSION, EvidenceMatchCompletenessError, EvidenceMatchDiagnosticError, build_evidence_pack, configured_evidence_match_contract, evidence_error_detail, evidence_match_max_tokens, evidence_match_run_telemetry, generate_draft, generate_selection_criteria_bundle, match_evidence_batch, provider_response_telemetry, reconcile_resume_structure_findings, repair_cover_letter, repair_selection_criteria_bundle, repair_tailored_resume, reset_evidence_match_run_telemetry, review_application_pack, review_cover_letter, review_selection_criteria_batch, review_tailored_resume, safe_evidence_log
 from .application_requirements import confirm_application_requirements, correct_application_requirements, load_application_requirements, material_requirements_unknown, parse_application_requirements, requirements_source_changed, validate_application_requirements
 from .application_decision import build_application_decision, decision_inputs, decision_is_current, validate_application_decision
 from .ats_verification import verify_resume_artifact, verify_document_export
@@ -449,6 +449,7 @@ def add_resume_quality_status(review: dict, content: str, plan: dict) -> dict:
     if review.get("status") != "pass" and not findings:
         factual_status = str(review.get("status") or "pending")
     quality = evaluate_resume_quality(content, plan)
+    incomplete = review.get("status") in {"pending", "provider_failed"}
     review["factual_status"] = factual_status
     if any(item.get("type") in content_types and item.get("blocks_release", True) for item in findings):
         quality["status"] = "fail"
@@ -464,6 +465,9 @@ def add_resume_quality_status(review: dict, content: str, plan: dict) -> dict:
             "issues": quality["issues"],
             "recommendation": "Regenerate after improving the Resume Plan or review this draft manually.",
         })
+    if incomplete:
+        review["factual_status"] = "pending"
+        review["quality_status"] = "pending"
     return review
 
 
@@ -2316,6 +2320,8 @@ def quality_check(
                     "message": "The current Resume integrity information is invalid. Regenerate the Resume before applying.",
                 }]}
             for validation_issue in resume_validation["issues"]:
+                if not validation_issue.get("blocks_release", True):
+                    continue
                 issues.append(QualityCheckIssue(
                     severity="error",
                     code=str(validation_issue.get("code") or "resume_integrity_failed"),
@@ -3412,6 +3418,8 @@ def generate_document(
         if resume_limit.get("scope") == "document" and resume_limit.get("constraint") in {"maximum", "exact"}:
             if resume_limit.get("unit") == "words":
                 resume_plan["maximum_words"] = resume_limit["value"]
+                resume_plan["maximum_words_source"] = "employer_explicit"
+                resume_plan["maximum_words_source_text"] = str(resume_limit.get("source_text") or "")
             elif resume_limit.get("unit") == "pages":
                 resume_plan["maximum_pages"] = resume_limit["value"]
         selection_plan_json = application.selection_plan_json or "{}"
@@ -3588,8 +3596,9 @@ def generate_document(
                 content = enforce_profile_contact(content, profile, "tailored_resume")
             repaired_validation = validate_resume_content(content, resume_plan or {}, metadata["used_experiences"])
             if not repaired_validation["valid"]:
-                resume_review["status"] = "fail"
-                resume_review.setdefault("results", []).append({"criteria_id": "resume_structure", "status": "fail", "issues": [{"type": issue["code"] if issue["code"] in {"role_order_mismatch", "omitted_role_expanded"} else "evidence_mismatch", "severity": "critical" if issue["code"] in {"role_order_mismatch", "omitted_role_expanded"} else "major", "blocks_release": True, "description": issue["message"], "recommended_action": "Repair this draft using its saved Resume Plan."} for issue in repaired_validation["issues"]]})
+                resume_review = reconcile_resume_structure_findings(
+                    resume_review, resume_plan or {}, repaired_validation["issues"], content,
+                )
         except ValueError as error:
             raise HTTPException(400, str(error))
         except AIServiceError as error:

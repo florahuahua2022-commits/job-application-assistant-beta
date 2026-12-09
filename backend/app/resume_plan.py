@@ -122,7 +122,17 @@ def validate_resume_content(content: str, plan: dict[str, Any], evidence_used: l
             issues.append({"code": "missing_required_section", "message": f"The CV is missing the {section} section."})
     word_count = len(re.findall(r"\b[\w'-]+\b", content, flags=re.UNICODE))
     if plan.get("maximum_words") and word_count > int(plan["maximum_words"]):
-        issues.append({"code": "resume_too_long", "message": "The CV exceeds the employer's explicit word limit."})
+        maximum = int(plan["maximum_words"])
+        employer = plan.get("maximum_words_source") == "employer_explicit"
+        issues.append({
+            "code": "resume_too_long",
+            "message": (f"The CV exceeds the employer's explicit maximum of {maximum} words."
+                        if employer else f"The CV exceeds the product-recommended limit of {maximum} words."),
+            "recommended_action": f"Merge overlapping bullets or delete lower-priority detail until the CV is at or below {maximum} words. Do not add new content.",
+            "severity": "major", "display_level": "error" if employer else "warning",
+            "blocks_release": employer,
+            "source_text": str(plan.get("maximum_words_source_text") or "") if employer else "",
+        })
     if set(map(str, evidence_used)) - selected_resume_evidence_ids(plan):
         issues.append({"code": "unselected_evidence_used", "message": "The CV uses evidence outside the Resume Curation Plan."})
     work_section = re.search(r"(?ims)^##\s*Work Experience\s*$\n(.*?)(?=^##\s|\Z)", content)
@@ -160,7 +170,8 @@ def validate_resume_content(content: str, plan: dict[str, Any], evidence_used: l
     present_positions = [positions[id(role)] for role in all_roles if positions[id(role)] >= 0]
     if len(present_positions) > 1 and present_positions != sorted(present_positions):
         issues.append({"code": "role_order_mismatch", "message": "The CV role headers do not follow reverse chronological Resume Plan order."})
-    return {"valid": not issues, "word_count": word_count, "issues": issues}
+    return {"valid": not any(issue.get("blocks_release", True) for issue in issues),
+            "word_count": word_count, "issues": issues}
 
 
 def deduplicate_resume_skills(content: str) -> str:
@@ -746,6 +757,8 @@ def build_resume_curation_plan(
         "timeline_evidence_ids": sorted(timeline_evidence_ids),
         "target_words": target_words,
         "maximum_words": 750,
+        "maximum_words_source": "product_default",
+        "maximum_words_source_text": "",
         "target_pages": 2,
         "maximum_pages": None,
         "required_sections": ["Professional Summary", "Key Skills", "Work Experience"],

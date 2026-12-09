@@ -20,6 +20,14 @@ from app import backup
 
 
 class SubmissionRecordTests(unittest.TestCase):
+    def test_incomplete_review_keeps_both_resume_statuses_pending(self):
+        review = {"status": "pending", "results": [{"issues": [{
+            "type": "review_output_incomplete", "severity": "advisory", "blocks_release": False,
+        }]}]}
+        result = add_resume_quality_status(review, "## Work Experience\nFictional role", {})
+        self.assertEqual((result["status"], result["factual_status"], result["quality_status"]),
+                         ("pending", "pending", "pending"))
+
     def test_resume_review_reports_factual_and_quality_status_separately(self):
         review = {"status": "pass", "generation_status": "clean", "results": []}
         plan = {"target_words": 650, "roles": [
@@ -833,6 +841,27 @@ This role coordinates projects, prepares reports and supports public-sector stak
 
         self.assertTrue(response.json()["ready"])
         self.assertNotIn("missing_document", [issue["code"] for issue in response.json()["issues"]])
+
+    def test_quality_check_does_not_promote_non_blocking_resume_validation_warning(self):
+        with Session(self.engine) as session:
+            session.add(ApplicantProfile(
+                first_name="Alex", last_name="Morgan", phone="0400000000", email="applicant@example.com"
+            ))
+            session.add_all([
+                GeneratedDocument(application_id=self.application_id, document_type="tailored_resume",
+                                  content="Fictional resume", reviewer_json='{"status":"pass"}', structured_content_json="{}"),
+                GeneratedDocument(application_id=self.application_id, document_type="cover_letter",
+                                  content="Fictional cover letter", reviewer_json='{"status":"pass"}'),
+            ])
+            self._confirm_quality_contract(session)
+            session.commit()
+        warning = {"valid": True, "issues": [{
+            "code": "resume_too_long", "message": "Product recommendation exceeded.",
+            "blocks_release": False, "severity": "major",
+        }]}
+        with patch("app.main.validate_resume_content", return_value=warning):
+            issues = self.client.get(f"/applications/{self.application_id}/quality-check").json()["issues"]
+        self.assertNotIn("resume_too_long", {item["code"] for item in issues})
 
     def test_selection_criteria_is_required_when_job_supplies_criteria(self):
         with Session(self.engine) as session:

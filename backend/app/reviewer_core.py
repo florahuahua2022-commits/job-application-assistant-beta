@@ -35,6 +35,7 @@ ISSUE_SEVERITY = {
     "missing_role_header": "critical",
     "role_order_mismatch": "critical",
     "omitted_role_expanded": "critical",
+    "review_output_incomplete": "advisory",
 }
 SHARED_REVIEW_ISSUE_TYPES = set(ISSUE_SEVERITY)
 SKILLS_ISSUE_TYPES = {"generation_under_utilized", "declared_evidence_unused", "requirement_omission", "thin_evidence_repeated", "internal_inconsistency"}
@@ -216,6 +217,8 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
     if issue_type == "unknown_reviewer_issue":
         description = f"Reviewer returned unsupported issue type '{reported_type}': {description}"
         category, display_level = "system", "warning"
+    elif issue_type == "review_output_incomplete":
+        category, display_level = "system", "warning"
     finding = {
         "type": issue_type,
         "severity": severity,
@@ -247,6 +250,48 @@ def _has_blank_serious_finding(issues: list[dict]) -> bool:
     return any(isinstance(issue, dict) and not str(issue.get("description") or "").strip()
                and ISSUE_SEVERITY.get(str(issue.get("type")), "major") in {"critical", "major"}
                for issue in issues)
+
+
+_PLACEHOLDERS = {"", "placeholder", "unknown", "n/a", "na", "...", "-", "tbd"}
+
+
+def _meaningful_review_value(value: Any) -> bool:
+    return str(value or "").strip().casefold() not in _PLACEHOLDERS
+
+
+def review_issue_is_complete(issue: Any) -> bool:
+    if not isinstance(issue, dict) or not _meaningful_review_value(issue.get("type")):
+        return False
+    if not _meaningful_review_value(issue.get("description")):
+        return False
+    if "location" in issue and not _meaningful_review_value(issue.get("location")) and not _meaningful_review_value(issue.get("location_kind")):
+        return False
+    if "recommended_action" in issue and not _meaningful_review_value(issue.get("recommended_action")):
+        return False
+    return True
+
+
+def review_output_is_complete(raw: Any) -> bool:
+    return isinstance(raw, dict) and all(review_issue_is_complete(issue) for issue in raw.get("issues") or [])
+
+
+def mark_review_incomplete(review: dict[str, Any]) -> dict[str, Any]:
+    issue = {
+        "type": "review_output_incomplete", "severity": "advisory", "display_level": "warning",
+        "category": "system", "blocks_release": False,
+        "description": "The automatic review was incomplete.", "evidence": "", "location": "Document review",
+        "recommended_action": "Retry the review or inspect the saved document manually.",
+    }
+    row = review.setdefault("results", [{"criteria_id": "document", "status": "pending", "issues": []}])[0]
+    row.setdefault("issues", []).append(issue)
+    blocked = any(findings_block_release(item.get("issues") or []) for item in review["results"])
+    if not blocked:
+        review["status"] = "pending"
+        row["status"] = "pending"
+        review["factual_status"] = "pending"
+        review["quality_status"] = "pending"
+        review["state"] = "pending"
+    return review
 
 
 def normalise_document_review(raw: dict[str, Any], document_id: str, **context) -> dict[str, Any]:

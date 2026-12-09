@@ -104,6 +104,14 @@ class ApplicationRequirementsParserTests(unittest.TestCase):
         limit = result["documents"]["cover_letter"]["limit"]
         self.assertEqual(limit, {"value": 2, "unit": "pages", "scope": "document", "constraint": "maximum", "source_text": "maximum 2 pages"})
 
+    def test_selection_criteria_page_limit_is_not_assigned_to_resume(self):
+        result = parse_application_requirements(
+            "Submit a resume. Address the Selection Criteria in no more than four (4) pages in total."
+        )
+        self.assertIsNone(result["documents"]["resume"]["limit"])
+        limit = result["documents"]["selection_criteria"]["limit"]
+        self.assertEqual((limit["value"], limit["unit"]), (4, "pages"))
+
     def test_lgirs_embedded_criteria_and_hyphenated_limit(self):
         result = parse_application_requirements(
             "Submit your CV and a maximum two-page cover letter addressing the following three criteria.\n"

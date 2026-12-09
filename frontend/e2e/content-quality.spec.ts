@@ -25,7 +25,7 @@ test("review findings keep factual errors visible and Dayforce advice collapsed 
   await expect(page.getByText("No issue with content.", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Generation needs review", { exact: true })).toHaveCount(0);
   await expect.soft(page.getByText("Factual check:", { exact: false })).toContainText("Writing quality:");
-  await expect.soft(page.getByRole("region", { name: "Warning findings" })).toContainText("Verify before continuing");
+  await expect.soft(page.getByRole("region", { name: "Error findings" })).toContainText("Verify before continuing");
   await expect.soft(page.getByText("Source detail needs assessment", { exact: true })).toBeVisible();
 });
 
@@ -57,12 +57,12 @@ test("missing source context stays blocking with pending status lines", async ({
       { type: "evidence_mismatch", severity: "major", display_level: "warning", blocks_release: true, description },
     ] },
   ] });
-  const warning = page.getByRole("region", { name: "Warning findings" });
-  await expect(warning).toContainText(description);
-  await expect(warning).toContainText("Verify before continuing");
+  const error = page.getByRole("region", { name: "Error findings" });
+  await expect(error).toContainText(description);
+  await expect(error).toContainText("Verify before continuing");
   const statuses = page.getByText("Factual check:", { exact: false });
   await expect(statuses).toHaveText(/Factual check:\s*pending.*Writing quality:\s*pending/);
   await expect(statuses).not.toContainText("pass");
-  await expect(page.getByRole("region", { name: "Error findings" })).toHaveCount(0);
-  await expect(page.getByText("Tailored CV needs verification", { exact: true })).toBeVisible();
+  await expect(error).toHaveCount(1);
+  await expect(page.getByText("Tailored CV needs corrections", { exact: true })).toBeVisible();
 });

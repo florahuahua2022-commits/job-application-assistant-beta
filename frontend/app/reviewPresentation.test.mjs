@@ -39,7 +39,25 @@ test("N20 warnings remain separate and true errors cannot be folded by display m
     { description: "Unknown check needs review", severity: "major", display_level: "warning", blocks_release: true },
     { description: "Unsupported experience", severity: "critical", display_level: "advisory", blocks_release: true },
   ]);
-  assert.equal(groups.warning.length, 1);
-  assert.equal(groups.error.length, 1);
+  assert.equal(groups.warning.length, 0);
+  assert.equal(groups.error.length, 2);
   assert.equal(groups.advisory.length, 0);
+});
+
+test("incomplete reviewer output is a non-blocking warning", () => {
+  const groups = presentation.groupReviewFindings([{
+    type: "review_output_incomplete", severity: "advisory", display_level: "warning",
+    blocks_release: false, description: "The automatic review was incomplete.",
+  }]);
+  assert.equal(groups.warning.length, 1);
+  assert.equal(groups.error.length, 0);
+});
+
+test("verification prompt follows the original warning metadata only for blockers", () => {
+  assert.equal(typeof presentation.requiresVerificationPrompt, "function");
+  assert.equal(presentation.requiresVerificationPrompt({ blocks_release: true, display_level: "warning" }), true);
+  assert.equal(presentation.requiresVerificationPrompt({ blocks_release: true, display_level: "error" }), false);
+  assert.equal(presentation.requiresVerificationPrompt({
+    type: "review_output_incomplete", blocks_release: false, display_level: "warning",
+  }), false);
 });
