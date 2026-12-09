@@ -52,3 +52,12 @@ test("incomplete reviewer output is a non-blocking warning", () => {
   assert.equal(groups.warning.length, 1);
   assert.equal(groups.error.length, 0);
 });
+
+test("verification prompt follows the original warning metadata only for blockers", () => {
+  assert.equal(typeof presentation.requiresVerificationPrompt, "function");
+  assert.equal(presentation.requiresVerificationPrompt({ blocks_release: true, display_level: "warning" }), true);
+  assert.equal(presentation.requiresVerificationPrompt({ blocks_release: true, display_level: "error" }), false);
+  assert.equal(presentation.requiresVerificationPrompt({
+    type: "review_output_incomplete", blocks_release: false, display_level: "warning",
+  }), false);
+});

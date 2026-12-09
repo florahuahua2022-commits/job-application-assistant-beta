@@ -35,6 +35,10 @@ export type ReviewFinding = {
   recommended_action?: string;
 };
 
+export function requiresVerificationPrompt(finding: ReviewFinding): boolean {
+  return finding.blocks_release === true && finding.display_level === "warning";
+}
+
 export function groupReviewFindings(findings: ReviewFinding[]) {
   const groups: Record<"error" | "warning" | "advisory", (ReviewFinding & { text: string })[]> = { error: [], warning: [], advisory: [] };
   const seen = new Set<string>();
