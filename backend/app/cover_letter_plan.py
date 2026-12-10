@@ -125,6 +125,11 @@ def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_o
         body = body[greeting.end():]
     body = re.split(r"(?im)^\s*(?:Yours (?:sincerely|faithfully)|Kind regards|Best regards)\b", body)[0]
     issues = []
+    if len(re.findall(r"\b[\w'-]+\b", content)) > 450:
+        issues.append({"type": "cover_letter_too_long", "severity": "advisory", "display_level": "advisory",
+                       "blocks_release": False, "description": "The cover letter exceeds the 450-word product guideline.",
+                       "location": "document_wide",
+                       "recommended_action": "Delete or combine lower-priority detail; do not add content."})
     for sentence in re.split(r"(?<=[.!?])\s+|\n\s*\n", body):
         text = normalise(sentence)
         mentioned_names = {match.group() for match in pattern.finditer(text)} if pattern else set()
@@ -205,11 +210,12 @@ def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_o
         quoted = bool(re.search(r"[\"“”][^\"“”]+[\"“”]", sentence))
         if quoted:
             continue
+        requirement_recap = bool(re.match(r"(?i)^\s*The (?:advertised role|role|position) requires\b", sentence))
         for priority in plan.get("priorities") or []:
             requirement_tokens = re.findall(r"[a-z0-9]+", str(priority.get("requirement") or "").casefold())
             requirement_ngrams = {tuple(requirement_tokens[index:index + 5]) for index in range(max(0, len(requirement_tokens) - 4))}
             sentence_ngrams = {tuple(sentence_tokens[index:index + 5]) for index in range(max(0, len(sentence_tokens) - 4))}
-            if requirement_ngrams & sentence_ngrams:
+            if requirement_recap or requirement_ngrams & sentence_ngrams:
                 issues.append({
                     "type": "jd_wording_repeated", "severity": "advisory", "display_level": "advisory",
                     "blocks_release": False, "description": "A cover-letter sentence repeats the advertised requirement wording.",

@@ -36,6 +36,16 @@ ISSUE_SEVERITY = {
     "role_order_mismatch": "critical",
     "omitted_role_expanded": "critical",
     "review_output_incomplete": "advisory",
+    "omitted_evidence_used": "critical",
+    "work_experience_bullet_limit_exceeded": "critical",
+    "role_bullet_limit_exceeded": "critical",
+    "summary_target_role_missing": "major",
+    "summary_experience_claim_changed": "major",
+    "summary_experience_claim_missing": "major",
+    "summary_tenure_attached_to_title": "major",
+    "summary_bullet_repetition": "advisory",
+    "summary_too_long": "advisory",
+    "cover_letter_too_long": "advisory",
 }
 SHARED_REVIEW_ISSUE_TYPES = set(ISSUE_SEVERITY)
 SKILLS_ISSUE_TYPES = {"generation_under_utilized", "declared_evidence_unused", "requirement_omission", "thin_evidence_repeated", "internal_inconsistency"}
@@ -46,7 +56,7 @@ def _has_material_problem(text: str) -> bool:
     # Negated approval is not an approval; these cues also protect mixed findings.
     return bool(re.search(
         r"\b(?:unsupported|fabricated|invented|overstat\w*|upgrad\w*|wrong|incorrect|"
-        r"conflict\w*|contradict\w*|mismatch|unverified|not supported|no (?:source|evidence)|"
+        r"conflict\w*|contradict\w*|mismatch|unverified|does not establish|not supported|no (?:source|evidence)|"
         r"absent from (?:the )?source|differs? from|not (?:match|confirmed|evidenced|established|sourced)|"
         r"without (?:source|evidence|support)|jd.only|not in (?:the )?source)\b", text, re.I,
     ) or (re.search(r"\b(?:cv|document|letter)\b[^.;\n]*\b(?:says|states|claims|reports)\b", text, re.I)
@@ -197,8 +207,22 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
         or re.search(r"\bno (?:actual )?defect\.?$", description.casefold())
         or re.search(r"\bno issues?(?: with (?:the )?content| found)?[.!\s]*$", description, re.I)
     )
-    if no_problem and _approval_only(description) and not _has_material_problem(description):
+    material_text = re.sub(r"\bunless\b[^.!?\n]*(?:[.!?]|$)", "", description, flags=re.I)
+    explicitly_informational = bool(re.search(
+        r"\b(?:not a material failure|not a defect|informational|no action(?: required)?)\b",
+        description + " " + recommended_action, re.I,
+    ))
+    supported_repetition_advice = (
+        bool(re.search(r"\b(?:traceable to|supported by|accurate to|is supported)\b", material_text, re.I))
+        and bool(re.search(r"\b(?:duplicat\w*|near-duplicate\w*|overlap\w*|redundan\w*|repeat\w*|thin\w*)\b", material_text, re.I))
+        and bool(re.search(r"\b(?:consider|optionally|may|could)\b", recommended_action, re.I))
+    )
+    material_problem = _has_material_problem(material_text)
+    if no_problem and not material_problem and _approval_only(description):
         return None
+    if ((explicitly_informational or supported_repetition_advice) and not material_problem
+            and not re.search(r"\b(?:claims?|source omits?)\b", description, re.I)):
+        severity = "advisory"
     category = "factual"
     optional = issue.get("obligation") not in {"must_answer", "must_submit"}
     skills_presentation = (

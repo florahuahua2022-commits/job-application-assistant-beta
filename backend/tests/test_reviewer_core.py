@@ -223,6 +223,64 @@ class SharedReviewerCoreTests(unittest.TestCase):
         self.assertEqual(review["status"], "pass")
         self.assertEqual(review["results"][0]["issues"], [])
 
+    def _normalised_finding(self, issue_type, description, action):
+        return normalise_document_review({"issues": [{
+            "type": issue_type, "description": description, "recommended_action": action,
+        }]}, "tailored_resume")["results"][0]["issues"][0]
+
+    def test_hypothetical_unless_clause_does_not_turn_borderline_advice_into_a_blocker(self):
+        finding = self._normalised_finding(
+            "unsupported_claim",
+            "This is borderline and flagged for verification. Overall it is not a material failure unless the label asserts a fictional setting not evidenced.",
+            "Optionally reword the fictional label or retain it as permitted.",
+        )
+        self.assertFalse(finding["blocks_release"])
+
+    def test_supported_duplicate_with_optional_consolidation_is_advisory(self):
+        finding = self._normalised_finding(
+            "unsupported_inference",
+            "Technical Skills lists Aurora and Beacon, which are traceable to CKB skill evidence. However Aurora duplicates content conveyed by Beacon and a records bullet, thinly spanning two sections.",
+            "Consider keeping the fictional skill in one location only.",
+        )
+        self.assertFalse(finding["blocks_release"])
+
+    def test_informational_not_a_defect_with_no_action_stays_non_blocking(self):
+        finding = self._normalised_finding(
+            "contradiction", "This fictional observation is informational, not a defect.",
+            "No action, but note that fictional near-duplicates could be consolidated.",
+        )
+        self.assertFalse(finding["blocks_release"])
+
+    def test_material_problem_before_unless_still_blocks(self):
+        finding = self._normalised_finding(
+            "unsupported_claim",
+            "The CV claims a fictional qualification that is unsupported unless another source is supplied.",
+            "Optionally reword the fictional sentence.",
+        )
+        self.assertTrue(finding["blocks_release"])
+
+    def test_supported_duplicate_with_a_real_unsupported_clause_still_blocks(self):
+        finding = self._normalised_finding(
+            "unsupported_inference",
+            "Aurora is traceable to CKB evidence and overlaps another entry. However Beacon is not supported by the source.",
+            "Consider keeping one entry.",
+        )
+        self.assertTrue(finding["blocks_release"])
+
+    def test_consider_alone_does_not_downgrade_a_finding(self):
+        finding = self._normalised_finding(
+            "unsupported_inference", "The fictional statement changes the responsibility level.",
+            "Consider revising the sentence.",
+        )
+        self.assertTrue(finding["blocks_release"])
+
+    def test_informational_finding_with_unsupported_claim_still_blocks(self):
+        finding = self._normalised_finding(
+            "unsupported_claim", "The document claims an unsupported fictional qualification; informational only.",
+            "No action.",
+        )
+        self.assertTrue(finding["blocks_release"])
+
 
 if __name__ == "__main__":
     unittest.main()
