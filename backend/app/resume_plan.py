@@ -6,9 +6,10 @@ from typing import Any
 from .ckb import EVIDENCE_TIMELINE_ONLY_WORD_THRESHOLD, evidence_density
 from .resume_timeline import apply_timeline, timeline_text
 from .job_model import match_advertised_tags
+from .delivery_checks import is_public_employer
 
 
-RESUME_PLAN_SCHEMA_VERSION = "2.0"
+RESUME_PLAN_SCHEMA_VERSION = "3.0"
 
 _ROLE_GENERIC_WORDS = {
     "ability", "background", "beneficial", "excellent", "experience", "preferred", "skills", "strong",
@@ -133,10 +134,38 @@ def validate_resume_content(content: str, plan: dict[str, Any], evidence_used: l
             "blocks_release": employer,
             "source_text": str(plan.get("maximum_words_source_text") or "") if employer else "",
         })
-    if set(map(str, evidence_used)) - selected_resume_evidence_ids(plan):
+    used_ids = set(map(str, evidence_used))
+    if used_ids - selected_resume_evidence_ids(plan):
         issues.append({"code": "unselected_evidence_used", "message": "The CV uses evidence outside the Resume Curation Plan."})
+    summary_contract = plan.get("summary_contract") or {}
+    summary_evidence_ids = {
+        str(evidence_id)
+        for anchor in summary_contract.get("anchors") or []
+        for evidence_id in anchor.get("evidence_ids") or []
+    } | set(map(str, (summary_contract.get("work_environment") or {}).get("evidence_ids") or []))
+    omitted_used = sorted(
+        evidence_id for evidence_id in used_ids
+        if (plan.get("evidence_disposition") or {}).get(evidence_id, {}).get("status") == "omitted"
+        and evidence_id not in summary_evidence_ids
+    )
+    if omitted_used:
+        issues.append({
+            "code": "omitted_evidence_used",
+            "message": "The CV uses evidence that the Resume Plan explicitly omitted.",
+            "recommended_action": "Delete content based on omitted evidence; do not replace it with new evidence.",
+            "severity": "major", "display_level": "error", "blocks_release": True,
+        })
     work_section = re.search(r"(?ims)^##\s*Work Experience\s*$\n(.*?)(?=^##\s|\Z)", content)
     role_content = work_section.group(1) if work_section else content
+    total_bullets = len(re.findall(r"(?m)^\s*[-*+]\s+", role_content))
+    total_limit = plan.get("work_experience_bullet_limit")
+    if isinstance(total_limit, int) and total_bullets > total_limit:
+        issues.append({
+            "code": "work_experience_bullet_limit_exceeded",
+            "message": f"The CV exceeds the Work Experience total of {total_limit} bullets.",
+            "recommended_action": "Merge compatible planned bullet groups or delete lower-priority detail; do not add content.",
+            "severity": "major", "display_level": "error", "blocks_release": True,
+        })
     raw_nonempty_lines = [line for line in role_content.splitlines() if _normalise_identity_text(line)]
     normalised_lines = [_normalise_identity_text(line) for line in raw_nonempty_lines]
     all_roles = plan.get("roles") or []
@@ -160,7 +189,12 @@ def validate_resume_content(content: str, plan: dict[str, Any], evidence_used: l
             end = min(later_positions, default=len(raw_nonempty_lines))
             bullet_count = sum(bool(re.match(r"^\s*[-*+]\s+", line)) for line in raw_nonempty_lines[position:end])
             if bullet_count > cap:
-                issues.append({"code": "role_bullet_limit_exceeded", "message": f"The CV exceeds the bullet limit for {marker}."})
+                issues.append({
+                    "code": "role_bullet_limit_exceeded",
+                    "message": f"The CV exceeds the bullet limit for {marker}.",
+                    "recommended_action": "Merge compatible bullets or delete lower-priority detail for this role; do not add content.",
+                    "severity": "major", "display_level": "error", "blocks_release": True,
+                })
     for role in all_roles:
         if not role.get("include_role_header") and candidates[id(role)]:
             issues.append({"code": "omitted_role_expanded", "message": f"The CV includes a role omitted by the Resume Plan: {role.get('role_marker') or role.get('source_section')}."})
@@ -323,6 +357,44 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
         r"(?ims)^##\s*([^\n]+)\s*$\n(.*?)(?=^##\s|\Z)", content,
     )}
     summary = next((text for name, text in sections.items() if name.casefold() == "professional summary"), "").strip()
+    summary_contract = plan.get("summary_contract") or {}
+    target_role = str(summary_contract.get("target_role") or "").strip()
+    allowed_claim = str(summary_contract.get("allowed_experience_claim") or "").strip()
+    if summary and target_role and _normalise_identity_text(target_role) not in _normalise_identity_text(summary):
+        issues.append({
+            "type": "summary_target_role_missing", "severity": "major", "blocks_release": True,
+            "description": "The Professional Summary omits the verified target role.",
+            "location": "Professional Summary", "evidence": target_role,
+            "recommended_action": "Name the verified target role without changing it.",
+        })
+    year_number = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
+    year_claims = re.findall(rf"(?i)\b{year_number}\+?\s+years?\b[^.!?\n]{{0,80}}", summary)
+    if allowed_claim:
+        if _normalise_identity_text(allowed_claim) not in _normalise_identity_text(summary) and year_claims:
+            issues.append({
+                "type": "summary_experience_claim_changed", "severity": "major", "blocks_release": True,
+                "description": "The Professional Summary changes the permitted experience-duration wording.",
+                "location": "Professional Summary", "evidence": allowed_claim,
+                "recommended_action": "Use the aggregate allowed claim exactly or omit the duration.",
+            })
+        for claim in year_claims:
+            normalised = _normalise_identity_text(claim)
+            if ("total employment experience" not in normalised
+                    and "administration and project support experience" not in normalised):
+                issues.append({
+                    "type": "summary_tenure_attached_to_title", "severity": "major", "blocks_release": True,
+                    "description": "The experience duration is attached to a specific title or unsupported scope.",
+                    "location": "Professional Summary", "evidence": allowed_claim,
+                    "recommended_action": "Describe duration only as total employment or administration and project support experience.",
+                })
+                break
+    elif year_claims:
+        issues.append({
+            "type": "summary_experience_claim_changed", "severity": "major", "blocks_release": True,
+            "description": "The Professional Summary states a duration when no aggregate duration is available.",
+            "location": "Professional Summary", "evidence": "No aggregate claim",
+            "recommended_action": "Remove the duration claim.",
+        })
     summary_sentences = [value.strip() for value in re.split(r"(?<=[.!?])\s+", summary) if value.strip()]
     if summary_sentences:
         first_word = (re.search(r"[A-Za-z][A-Za-z'-]*", summary_sentences[0]) or [""])[0].casefold()
@@ -509,6 +581,98 @@ def _has_bullet_content(item: dict[str, Any]) -> bool:
     return any(str(item.get(field) or "").strip() for field in ("action", "responsibility", "task", "result", "detail"))
 
 
+def _has_non_date_quantity(text: str) -> bool:
+    value = re.sub(r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}\b", " ", text)
+    value = re.sub(r"\b(?:19|20)\d{2}\b", " ", value)
+    value = re.sub(r"\b\d{1,2}[:.]\d{2}\s*(?:am|pm)?\b", " ", value, flags=re.I)
+    return bool(re.search(r"\b\d+(?:[.,]\d+)?%?\b", value))
+
+
+def _distinctive_fact_score(item: dict[str, Any]) -> tuple[int, int, int]:
+    text = " ".join(str(item.get(field) or "") for field in ("source_text", "action", "result", "detail"))
+    return (
+        int(_has_non_date_quantity(text)),
+        int(bool(item.get("tools") or item.get("systems"))),
+        len(set(re.findall(r"[a-z0-9]+", text.casefold()))),
+    )
+
+
+def _compatibility_key(item: dict[str, Any]) -> tuple[str, frozenset[str]]:
+    text = str(item.get("action") or item.get("task") or item.get("source_text") or "")
+    words = [word for word in re.findall(r"[a-z]+", text.casefold()) if word not in _TERM_STOPWORDS]
+    if not words:
+        return "", frozenset()
+    action = re.sub(r"(?:ing|ed|s)$", "", words[0])
+    objects = frozenset(re.sub(r"(?:ing|ed|s)$", "", word) for word in words[1:] if len(word) >= 3)
+    return action, objects
+
+
+def _compatible_for_compression(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    left_action, left_objects = _compatibility_key(left)
+    right_action, right_objects = _compatibility_key(right)
+    return bool(left_action and left_action == right_action and left_objects & right_objects)
+
+
+def _apply_bullet_budget(
+    roles: list[dict[str, Any]],
+    evidence_by_id: dict[str, dict[str, Any]],
+    support: dict[str, list[tuple[str, str, str]]],
+    work_budget: int,
+) -> tuple[int, list[dict[str, Any]], dict[str, dict[str, str]]]:
+    visible = [role for role in roles if role.get("include_role_header")]
+    capacity = max(0, min(20 if work_budget == 430 else 22, (work_budget - 8 * len(visible)) // 18))
+    role_by_id = {
+        str(evidence_id): role
+        for role in visible
+        for evidence_id in role.get("selected_evidence_ids") or []
+    }
+
+    def rank(evidence_id: str) -> tuple:
+        links = support.get(evidence_id, [])
+        direct_essential = sum(importance == "essential" and framing == "direct" for _, importance, framing in links)
+        direct = sum(framing == "direct" for _, _, framing in links)
+        adjacent = sum(framing == "adjacent" for _, _, framing in links)
+        role = role_by_id[evidence_id]
+        return (
+            bool(direct_essential), direct_essential, len({criterion for criterion, _, _ in links}),
+            bool(direct), direct, bool(adjacent), _distinctive_fact_score(evidence_by_id[evidence_id]),
+            _date_value(role.get("display_period")), -role.get("source_order", 0),
+        )
+
+    eligible = [evidence_id for evidence_id in role_by_id if _has_bullet_content(evidence_by_id[evidence_id])]
+    chosen: list[str] = []
+    for role in visible:
+        options = [evidence_id for evidence_id in eligible if role_by_id[evidence_id] is role]
+        if options and len(chosen) < capacity:
+            chosen.append(max(options, key=rank))
+    for evidence_id in sorted((value for value in eligible if value not in chosen), key=rank, reverse=True):
+        if len(chosen) >= capacity:
+            break
+        role = role_by_id[evidence_id]
+        if sum(role_by_id[value] is role for value in chosen) < 6:
+            chosen.append(evidence_id)
+    groups = [{"source_section": role_by_id[evidence_id]["source_section"], "evidence_ids": [evidence_id]}
+              for evidence_id in chosen]
+    disposition = {evidence_id: {"status": "retained", "reason_code": "within_role_budget"} for evidence_id in chosen}
+    for evidence_id in sorted(set(eligible) - set(chosen), key=rank, reverse=True):
+        compatible = next((group for group in groups
+                           if len(group["evidence_ids"]) < 2
+                           and group["source_section"] == role_by_id[evidence_id]["source_section"]
+                           and _compatible_for_compression(
+                               evidence_by_id[evidence_id], evidence_by_id[group["evidence_ids"][0]],
+                           )), None)
+        if compatible:
+            compatible["evidence_ids"].append(evidence_id)
+            disposition[evidence_id] = {"status": "compressed", "reason_code": "compatible_same_role_fact"}
+        else:
+            disposition[evidence_id] = {"status": "omitted", "reason_code": "work_experience_capacity"}
+    for evidence_id in set(role_by_id) - set(eligible):
+        disposition[evidence_id] = {"status": "omitted", "reason_code": "no_bullet_content"}
+    for role in roles:
+        role["max_bullets"] = sum(group["source_section"] == role["source_section"] for group in groups) if role.get("include_role_header") else 0
+    return capacity, groups, disposition
+
+
 def build_resume_curation_plan(
     job_model: dict[str, Any],
     matches: dict[str, Any],
@@ -517,7 +681,11 @@ def build_resume_curation_plan(
     max_evidence: int | None = None,
     application_decision: dict[str, Any] | None = None,
     outcome_learning: dict[str, Any] | None = None,
+    aggregate_experience: dict[str, Any] | None = None,
     generation_date=None,
+    maximum_words: int = 750,
+    maximum_words_source: str = "product_default",
+    maximum_words_source_text: str = "",
 ) -> dict[str, Any]:
     evidence_by_id = {str(item.get("evidence_id")): item for item in ckb if item.get("evidence_id")}
     max_evidence = len(evidence_by_id) if max_evidence is None else max_evidence
@@ -739,6 +907,11 @@ def build_resume_curation_plan(
         for section in timeline_sections
         for item in role_groups[section]
     }
+    effective_target_words = min(target_words, maximum_words)
+    work_experience_budget = max(effective_target_words - 220, 250)
+    work_experience_bullet_limit, bullet_groups, evidence_disposition = _apply_bullet_budget(
+        roles, evidence_by_id, support, work_experience_budget,
+    )
     selected = [item for item in selected if item["source_section"] not in ineligible]
     selected_set = {item["evidence_id"] for item in selected}
     source_groups = {}
@@ -751,18 +924,52 @@ def build_resume_curation_plan(
         group["evidence_ids"].append(item["evidence_id"])
     for group in source_groups.values():
         group["source_detail"] = "\n".join(dict.fromkeys(group.pop("parts")))
+    identity = job_model.get("job_identity") or {}
+    target_role = str(identity.get("role_title") or "").strip()
+    summary_contract: dict[str, Any] = {"anchors": []}
+    if target_role:
+        summary_contract["target_role"] = target_role
+    allowed_claim = str((aggregate_experience or {}).get("allowed_claim") or "").strip()
+    if allowed_claim and re.fullmatch(r"\d+\+? years of (?:total employment|administration and project support) experience", allowed_claim, re.I):
+        summary_contract["allowed_experience_claim"] = allowed_claim
+    else:
+        summary_contract["tenure_omitted_reason"] = "aggregate_claim_unavailable" if not allowed_claim else "aggregate_claim_format_not_allowed"
+    selected_sources = {str(item["evidence_id"]): evidence_by_id[str(item["evidence_id"])] for item in selected}
+    environment_ids = [evidence_id for evidence_id, item in selected_sources.items()
+                       if is_public_employer(item)]
+    if environment_ids:
+        summary_contract["work_environment"] = {"text": "public-sector administration", "evidence_ids": environment_ids[:2]}
+    for match in matches.get("matches") or []:
+        evidence_ids = [str(value) for value in match.get("matched_evidence") or [] if str(value) in selected_sources]
+        if not evidence_ids or str(match.get("match_type")) != "direct":
+            continue
+        criterion = criteria.get(str(match.get("criteria_id")), {})
+        requirement_terms = _term_roots(str(criterion.get("criteria_text") or ""))
+        source_terms = set().union(*(_term_roots(str(selected_sources[value].get("source_text") or "")) for value in evidence_ids))
+        supported_terms = sorted(requirement_terms & source_terms)
+        if supported_terms:
+            summary_contract["anchors"].append({
+                "criterion_id": str(match.get("criteria_id")), "evidence_ids": evidence_ids,
+                "supported_terms": supported_terms[:5],
+            })
+        if len(summary_contract["anchors"]) == 3:
+            break
     return {
         "schema_version": RESUME_PLAN_SCHEMA_VERSION,
         "timeline": timeline,
         "timeline_evidence_ids": sorted(timeline_evidence_ids),
         "target_words": target_words,
-        "maximum_words": 750,
-        "maximum_words_source": "product_default",
-        "maximum_words_source_text": "",
+        "maximum_words": maximum_words,
+        "maximum_words_source": maximum_words_source,
+        "maximum_words_source_text": maximum_words_source_text,
         "target_pages": 2,
         "maximum_pages": None,
         "required_sections": ["Professional Summary", "Key Skills", "Work Experience"],
         "roles": roles,
+        "work_experience_bullet_limit": work_experience_bullet_limit,
+        "bullet_groups": bullet_groups,
+        "evidence_disposition": evidence_disposition,
+        "summary_contract": summary_contract,
         "selected_evidence": selected,
         "source_groups": list(source_groups.values()),
         "requirement_matches": [
@@ -785,11 +992,11 @@ def build_resume_curation_plan(
             else "explicit_evidence_budget" if support[evidence_id] else "low_relevance"
         ) for evidence_id, item in evidence_by_id.items()
             if evidence_id not in selected_set and evidence_id not in timeline_evidence_ids},
-        "section_budget": {"professional_summary": 80, "key_skills": 90, "work_experience": max(target_words - 220, 250), "education_qualifications_references": 50},
+        "section_budget": {"professional_summary": 80, "key_skills": 90, "work_experience": work_experience_budget, "education_qualifications_references": 50},
         "rules": [
-            "Relevant roles normally use 4–6 distinct bullets and condensed roles 0–2; these are guidance, never a reason to omit a unique fact.",
+            "Every visible role must obey its integer max_bullets ceiling; bullet_groups are the only facts authorised for compression into one bullet.",
             "Preserve the reverse chronological order in plan.roles; relevance controls only content budget.",
-            "max_bullets null means no mechanical ceiling. One evidence record may support multiple distinct actions; never repeat an action to fill space.",
+            "Evidence disposition records every planned compression or omission; never restore omitted facts merely to fill space.",
             "Word and page targets are guidance; employer limits take priority. Preserve distinctive relevant facts before compressing generic duties.",
             "Adjacent and continuity-only evidence must not be presented as direct JD capability evidence.",
             "promote, keep and compress roles must retain their role header; omit roles may be absent.",

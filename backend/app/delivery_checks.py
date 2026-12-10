@@ -17,6 +17,21 @@ OUTPUT_PLACEHOLDER = re.compile(
 )
 
 
+def employment_organisation(item):
+    explicit = str(item.get("organization") or item.get("organisation") or "").strip()
+    if explicit:
+        return explicit
+    parts = [part.strip() for part in str(item.get("source_section") or "").split(">") if part.strip()]
+    return parts[-2] if len(parts) >= 3 else ""
+
+
+def is_public_employer(item):
+    return bool(re.search(
+        r"(?i)^(?:department of\b|(?:state|federal|local) government\b|.*\b(?:government|authority|commission|public service)\b)",
+        employment_organisation(item),
+    ))
+
+
 def apply_delivery_review(review, findings):
     if findings:
         review["status"] = "fail"

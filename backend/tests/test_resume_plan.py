@@ -459,11 +459,12 @@ Jan 2010 - Dec 2010"""
         model = {"criteria": [{"criteria_id": "C1", "criteria_type": "essential"}]}
         matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["EA1", "EA2", "EA3"], "match_type": "direct", "coverage": "strong"}]}
         plan = build_resume_curation_plan(model, matches, ckb)
-        self.assertEqual(RESUME_PLAN_SCHEMA_VERSION, "2.0")
+        self.assertEqual(RESUME_PLAN_SCHEMA_VERSION, "3.0")
         self.assertEqual([role["source_section"] for role in plan["roles"]], ["Work > Current Finance", "Work > Executive Assistant"])
         self.assertEqual((plan["roles"][0]["curation_action"], plan["roles"][0]["max_bullets"]), ("omit", 0))
         self.assertEqual(plan["roles"][0]["selected_evidence_ids"], [])
-        self.assertEqual((plan["roles"][1]["curation_action"], plan["roles"][1]["max_bullets"]), ("promote", None))
+        self.assertEqual(plan["roles"][1]["curation_action"], "promote")
+        self.assertIsInstance(plan["roles"][1]["max_bullets"], int)
         self.assertEqual([item["evidence_id"] for item in plan["selected_evidence"]], ["EA1", "EA2", "EA3"])
         self.assertEqual([item["evidence_id"] for item in resume_evidence_pack(json.dumps(ckb), json.dumps(plan))], ["EA1", "EA2", "EA3"])
 
@@ -489,7 +490,7 @@ Jan 2010 - Dec 2010"""
         promoted = [role for role in plan["roles"] if role["curation_action"] == "promote"]
 
         self.assertEqual(len(promoted), 2)
-        self.assertTrue(all(role["max_bullets"] is None for role in promoted))
+        self.assertTrue(all(type(role["max_bullets"]) is int and role["max_bullets"] > 0 for role in promoted))
 
     def test_objective_quality_gate_flags_the_audited_failure_shape(self):
         plan = {"target_words": 650, "roles": [
@@ -516,7 +517,7 @@ Jan 2010 - Dec 2010"""
             ]}
             plan = build_resume_curation_plan({"criteria": []}, matches, ckb)
             self.assertEqual(plan["roles"][0]["curation_action"], "promote")
-            self.assertIsNone(plan["roles"][0]["max_bullets"])
+            self.assertIsInstance(plan["roles"][0]["max_bullets"], int)
             adjacent = next(item for item in plan["selected_evidence"] if item["evidence_id"] == "FIN2")
             self.assertEqual((adjacent["curation_action"], adjacent["evidence_framing"]), ("feature", "adjacent"))
         for match in matches["matches"]:

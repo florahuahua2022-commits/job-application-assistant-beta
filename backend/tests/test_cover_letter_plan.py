@@ -105,11 +105,11 @@ class CoverLetterPlanTests(unittest.TestCase):
 
         plan = build_cover_letter_plan(self.job_model, self.matches, self.ckb, profile)
 
-        self.assertEqual(COVER_LETTER_PLAN_SCHEMA_VERSION, "1.0")
+        self.assertEqual(COVER_LETTER_PLAN_SCHEMA_VERSION, "2.0")
         self.assertEqual(plan["priorities"][0]["criteria_id"], "C1")
         self.assertEqual([item["evidence_id"] for item in plan["selected_evidence"]], ["EV1", "EV2"])
         self.assertEqual(plan["evidence_gaps"], ["C3"])
-        self.assertEqual(sum(item["target_share"] for item in plan["narrative_plan"]), 1.0)
+        self.assertLessEqual(sum(item["sentence_budget"] for item in plan["narrative_plan"]), 15)
         self.assertEqual(plan["declared_intent"]["source"], "user_declared_intent_not_career_evidence")
         self.assertEqual(selected_cover_letter_evidence_ids(plan), {"EV1", "EV2"})
 
@@ -189,7 +189,7 @@ class CoverLetterPlanTests(unittest.TestCase):
             [item["evidence_id"] for item in plan["selected_evidence"]],
             ["CCCC", "CHEVRON", "PRATT"],
         )
-        close = next(item for item in plan["narrative_plan"] if item["section"] == "close")
+        close = next(item for item in plan["narrative_plan"] if item["section"] == "motivation_and_close")
         self.assertIn("without adding a new capability or recap", close["purpose"])
         self.assertNotIn("Connect role fit", close["purpose"])
         self.assertIn("separate sentence", close["purpose"])
@@ -201,8 +201,9 @@ class CoverLetterPlanTests(unittest.TestCase):
 
         plan = build_cover_letter_plan(self.job_model, self.matches, self.ckb, profile)
 
-        alignment = next(item for item in plan["narrative_plan"] if item["section"] == "role_and_organisation_alignment")
-        self.assertIn("do not invent applicant motivation", alignment["purpose"])
+        alignment = next(item for item in plan["narrative_plan"] if item["section"] == "motivation_and_close")
+        self.assertEqual(alignment["motivation_source"], "neutral_close")
+        self.assertIn("without inventing applicant motivation", alignment["purpose"])
 
     def test_distinct_primary_does_not_fill_second_slot_with_reused_evidence(self):
         allocation = {"items": [
