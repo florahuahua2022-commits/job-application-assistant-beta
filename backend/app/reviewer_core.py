@@ -234,7 +234,7 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
         finding.update(classification_reason="verbatim_same_role_source", source_evidence_id=source_id)
     elif skills_presentation and severity == "advisory" and re.search(r"\b(?:omits?|omitted|missing|lacks?)\b", description, re.I):
         finding["classification_reason"] = "supported_skills_omission"
-    for key in ("requirement_id", "owner", "obligation"):
+    for key in ("requirement_id", "evidence_id", "narrative_slot", "owner", "obligation"):
         if issue.get(key):
             finding[key] = str(issue[key])
     if issue.get("location_kind") in {"exact_quote", "section", "document_wide"}:

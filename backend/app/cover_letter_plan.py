@@ -3,13 +3,15 @@ from calendar import monthrange
 from datetime import date, datetime
 import re
 from typing import Any
+from .delivery_checks import is_public_employer
 
 
-COVER_LETTER_PLAN_SCHEMA_VERSION = "1.0"
+COVER_LETTER_PLAN_SCHEMA_VERSION = "2.0"
 
 COVER_LETTER_FACT_RULES = (
     "Every applicant employment claim, including opening summaries, must be supported by plan-selected evidence; "
-    "candidate_evidence_ids and unselected records are not permission to use them. Check actual prose, not only declared IDs. "
+    "a document_evidence_policy candidate is also permitted only in a declared narrative slot or as a replacement for failed selected evidence; "
+    "prohibited and other unselected records are not permission to use them. Check actual prose, not only declared IDs. "
     "Use past tense for completed employment. Never say current role, currently employed, or use present-tense duties "
     "for a closed past employment period. Current employment requires explicit current/present/ongoing status or an "
     "open-ended authoritative time_period; missing dates do not establish current employment. "
@@ -54,6 +56,8 @@ def _coverage_terms(value: str) -> set[str]:
 
 def _employment_end(value: str) -> date | None:
     # Month/year precision means the end of that month/year, not its first day.
+    if re.fullmatch(r"(?i)present|current|ongoing|now", value.strip()):
+        return date.max
     for fmt in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%b %Y", "%B %Y", "%Y-%m", "%Y"):
         try:
             parsed = datetime.strptime(value.strip(), fmt).date()
@@ -65,6 +69,22 @@ def _employment_end(value: str) -> date | None:
             return parsed.replace(day=monthrange(parsed.year, parsed.month)[1])
         return parsed
     return None
+
+
+def _employment_recency(item: dict[str, Any]) -> date:
+    period = item.get("time_period") or {}
+    end = str(period.get("end") or "").strip()
+    if not end and str(period.get("start") or "").strip():
+        return date.max
+    return _employment_end(end) or date.min
+
+
+_YEAR_WORD = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
+
+
+def _opening_paragraph(content: str) -> str:
+    paragraphs = [value.strip() for value in re.split(r"\n\s*\n", content) if value.strip()]
+    return next((value for value in paragraphs if re.search(r"\b(?:I|my|me)\b", value, re.I)), paragraphs[0] if paragraphs else "")
 
 
 def _present_predicate(sentence: str) -> bool:
@@ -83,7 +103,7 @@ def _present_predicate(sentence: str) -> bool:
 
 def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_of: date | None = None) -> list[dict]:
     as_of = as_of or date.today()
-    selected_ids = selected_cover_letter_evidence_ids(plan)
+    selected_ids = permitted_cover_letter_evidence_ids(plan)
 
     def normalise(value: str) -> str:
         return re.sub(r"[^\w]+", " ", value.casefold()).strip()
@@ -153,11 +173,60 @@ def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_o
                 "location": "document_wide",
                 "recommended_action": "State the selected evidence as an applicant fact; repeating the advertised requirement alone does not count as coverage.",
             })
+    allowed_claim = str((plan.get("opening_contract") or {}).get("allowed_experience_claim") or "").strip()
+    opening = _opening_paragraph(body)
+    year_claims = re.findall(rf"(?i)\b{_YEAR_WORD}\+?\s+years?\b[^.!?\n]{{0,80}}", opening)
+    if allowed_claim:
+        if year_claims and _identity_text(allowed_claim) not in _identity_text(opening):
+            issues.append({
+                "type": "unsupported_claim", "description": "The opening changes the permitted experience-duration wording.",
+                "location": "opening", "evidence": allowed_claim,
+                "recommended_action": "Use the aggregate allowed claim exactly or omit the duration.",
+            })
+        if any("total employment experience" not in _identity_text(claim)
+               and "administration and project support experience" not in _identity_text(claim)
+               for claim in year_claims):
+            issues.append({
+                "type": "unsupported_claim", "description": "The opening attaches experience duration to a specific title or unsupported scope.",
+                "location": "opening", "evidence": allowed_claim,
+                "recommended_action": "Describe duration only as total employment or administration and project support experience.",
+            })
+    elif year_claims:
+        issues.append({
+            "type": "unsupported_claim", "description": "The letter states a duration when no aggregate duration is available.",
+            "location": "opening", "evidence": "No aggregate claim",
+            "recommended_action": "Remove the duration claim.",
+        })
+    identity_values = [_identity_text(value) for value in (plan.get("job_identity") or {}).values() if isinstance(value, str) and value.strip()]
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", body):
+        sentence_tokens = re.findall(r"[a-z0-9]+", sentence.casefold())
+        if len(sentence_tokens) < 5 or any(value and value in _identity_text(sentence) for value in identity_values):
+            continue
+        quoted = bool(re.search(r"[\"“”][^\"“”]+[\"“”]", sentence))
+        if quoted:
+            continue
+        for priority in plan.get("priorities") or []:
+            requirement_tokens = re.findall(r"[a-z0-9]+", str(priority.get("requirement") or "").casefold())
+            requirement_ngrams = {tuple(requirement_tokens[index:index + 5]) for index in range(max(0, len(requirement_tokens) - 4))}
+            sentence_ngrams = {tuple(sentence_tokens[index:index + 5]) for index in range(max(0, len(sentence_tokens) - 4))}
+            if requirement_ngrams & sentence_ngrams:
+                issues.append({
+                    "type": "jd_wording_repeated", "severity": "advisory", "display_level": "advisory",
+                    "blocks_release": False, "description": "A cover-letter sentence repeats the advertised requirement wording.",
+                    "location": sentence, "evidence": str(priority.get("criteria_id") or ""),
+                    "recommended_action": "Replace the sentence with an applicant fact that responds to the requirement.",
+                })
+                break
     return issues
 
 
 def selected_cover_letter_evidence_ids(plan: dict[str, Any]) -> set[str]:
     return {str(item.get("evidence_id")) for item in plan.get("selected_evidence") or [] if item.get("evidence_id")}
+
+
+def permitted_cover_letter_evidence_ids(plan: dict[str, Any]) -> set[str]:
+    policy = plan.get("document_evidence_policy") or {}
+    return selected_cover_letter_evidence_ids(plan) | set(map(str, policy.get("candidate") or []))
 
 
 def cover_letter_evidence_pack(ckb_json: str, plan_json: str) -> list[dict[str, Any]]:
@@ -166,7 +235,13 @@ def cover_letter_evidence_pack(ckb_json: str, plan_json: str) -> list[dict[str, 
     except (TypeError, json.JSONDecodeError):
         return []
     by_id = {str(item.get("evidence_id")): item for item in ckb if isinstance(item, dict)}
-    return [by_id[str(item.get("evidence_id"))] for item in plan.get("selected_evidence") or [] if str(item.get("evidence_id")) in by_id]
+    policy = plan.get("document_evidence_policy") or {}
+    selected = selected_cover_letter_evidence_ids(plan)
+    candidates = set(map(str, policy.get("candidate") or []))
+    ordered_ids = [str(item.get("evidence_id")) for item in plan.get("selected_evidence") or []]
+    ordered_ids.extend(value for value in policy.get("candidate") or [] if str(value) not in selected)
+    return [{**by_id[evidence_id], "_document_evidence_status": "selected" if evidence_id in selected else "candidate"}
+            for evidence_id in ordered_ids if evidence_id in by_id and evidence_id in selected | candidates]
 
 
 def build_cover_letter_plan(
@@ -176,6 +251,7 @@ def build_cover_letter_plan(
     applicant_profile: Any | None = None,
     evidence_already_detailed: list[str] | None = None,
     evidence_allocation: dict[str, Any] | None = None,
+    aggregate_experience: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     role_title = str(job_model.get("position_title") or (job_model.get("job_identity") or {}).get("role_title") or "")
     role_terms = {}
@@ -291,22 +367,90 @@ def build_cover_letter_plan(
         "preferences_notes": getattr(applicant_profile, "preferences_notes", None) or "",
     }
     has_declared_motivation = bool(intent["motivation"].strip() and intent["motivation"].strip().lower() != "not provided")
+    public_candidates = [evidence_id for evidence_id in evidence_candidates if is_public_employer(evidence_by_id[evidence_id])]
+    recent_public = max(public_candidates, key=lambda evidence_id: (
+        _employment_recency(evidence_by_id[evidence_id]).toordinal(),
+        evidence_id,
+    ), default=None)
+    if recent_public and recent_public not in selected_ids:
+        selected_ids.append(recent_public)
+        selected_evidence.append({
+            "evidence_id": recent_public,
+            "source_section": str(evidence_by_id[recent_public].get("source_section") or "Master Resume"),
+            "previously_detailed": recent_public in detailed,
+            "allocation_use": allocation_by_id.get(recent_public, {}).get("cover_letter", {}).get("use", "primary"),
+            "purpose": "mandatory_recent_public_sector_context",
+        })
+        for comparison in comparisons:
+            if comparison["evidence_id"] == recent_public:
+                comparison.update(selected=True, reason="Selected as the latest explicitly supported public-sector source.")
+    for priority in priorities:
+        priority["selected_evidence_ids"] = [value for value in priority["candidate_evidence_ids"] if value in selected_ids]
+    relevant_ids = {value for priority in priorities for value in priority["candidate_evidence_ids"]}
+    resume_ids = {evidence_id for evidence_id, item in allocation_by_id.items() if item.get("resume")}
+    candidate_ids = sorted((resume_ids & relevant_ids) - set(selected_ids))
+    policy = {
+        "selected": list(dict.fromkeys(selected_ids)),
+        "candidate": candidate_ids,
+        "prohibited": sorted(set(evidence_by_id) - set(selected_ids) - set(candidate_ids)),
+    }
+    strongest = next((value for value in selected_ids if value != recent_public), recent_public or next(iter(selected_ids), None))
+    stakeholder = next((value for value in selected_ids if value != strongest and re.search(
+        r"(?i)\b(?:stakeholder|client|supplier|partner|team|meeting)\b", str(evidence_by_id[value].get("source_text") or ""))), None)
+    if not stakeholder:
+        stakeholder = next((value for value in selected_ids if value not in {strongest, recent_public}), strongest)
+    earlier = next((value for value in selected_ids if value not in {strongest, stakeholder, recent_public}), None)
+    identity = job_model.get("job_identity") or {}
+    opening_contract = {
+        "allowed_job_identity_fields": [field for field in ("role_title", "department_full_name", "hiring_organisation", "position_number") if identity.get(field)],
+    }
+    allowed_claim = str((aggregate_experience or {}).get("allowed_claim") or "").strip()
+    if allowed_claim and re.fullmatch(r"\d+\+? years of (?:total employment|administration and project support) experience", allowed_claim, re.I):
+        opening_contract["allowed_experience_claim"] = allowed_claim
+    else:
+        opening_contract["tenure_omitted_reason"] = "aggregate_claim_unavailable" if not allowed_claim else "aggregate_claim_format_not_allowed"
+    slots = [
+        {"section": "opening", "required": True, "selected_evidence_ids": [], "allowed_job_identity_fields": opening_contract["allowed_job_identity_fields"], "sentence_budget": 2},
+        {"section": "strongest_relevant_experience", "required": bool(strongest), "selected_evidence_ids": [strongest] if strongest else [], "allowed_job_identity_fields": [], "sentence_budget": 3},
+        {"section": "stakeholder_coordination", "required": bool(stakeholder), "selected_evidence_ids": [stakeholder] if stakeholder else [], "allowed_job_identity_fields": [], "sentence_budget": 3},
+        {"section": "recent_public_sector_experience", "required": bool(recent_public), "status": "available" if recent_public else "not_available", "selected_evidence_ids": [recent_public] if recent_public else [], "allowed_job_identity_fields": [], "sentence_budget": 3},
+        {"section": "earlier_experience", "required": False, "selected_evidence_ids": [earlier] if earlier else [], "allowed_job_identity_fields": [], "sentence_budget": 2},
+        {"section": "motivation_and_close", "required": True, "selected_evidence_ids": [], "allowed_job_identity_fields": [], "sentence_budget": 2,
+         "motivation_source": "applicant_profile" if has_declared_motivation else "neutral_close",
+         "purpose": ("Use declared motivation without presenting it as employment fact."
+                     if has_declared_motivation else
+                     "Use a neutral close without inventing applicant motivation, values or purpose; close without adding a new capability or recap, and state unrelated confirmations in a separate sentence.")},
+    ]
+    evidence_slots = slots[1:5]
+    used_slots: set[str] = set()
+    for priority in priorities[:3]:
+        slot = next((item for item in evidence_slots
+                     if item["section"] not in used_slots
+                     and set(item["selected_evidence_ids"]) & set(priority["candidate_evidence_ids"])), None)
+        if slot is None:
+            slot = next((item for item in evidence_slots if item["section"] not in used_slots), evidence_slots[0])
+            replacement = next((value for value in priority["candidate_evidence_ids"] if value in selected_ids), None)
+            if replacement:
+                slot["selected_evidence_ids"] = [replacement]
+        slot.setdefault("assigned_priority_ids", []).append(priority["criteria_id"])
+        used_slots.add(slot["section"])
+    priorities_by_id = {item["criteria_id"]: item for item in priorities}
+    for slot in slots:
+        relevant = {
+            evidence_id
+            for priority_id in slot.get("assigned_priority_ids") or []
+            for evidence_id in priorities_by_id[priority_id]["candidate_evidence_ids"]
+        }
+        slot["candidate_evidence_ids"] = sorted(relevant & set(candidate_ids))
     return {
         "schema_version": COVER_LETTER_PLAN_SCHEMA_VERSION,
         "priorities": priorities,
         "selected_evidence": selected_evidence,
+        "document_evidence_policy": policy,
         "candidate_comparison": comparisons,
         "job_identity": job_model.get("job_identity") or {},
         "evidence_gaps": [item["criteria_id"] for item in priorities if item["match_type"] == "insufficient"],
         "declared_intent": intent,
-        "narrative_plan": [
-            {"section": "opening", "purpose": "Name the role and organisation without generic enthusiasm claims.", "target_share": 0.15},
-            {"section": "role_and_organisation_alignment", "purpose": (
-                "Use declared motivation and JD context; do not present intent as employment fact."
-                if has_declared_motivation else
-                "Use neutral advertised-role and organisation facts only; do not invent applicant motivation, values or purpose."
-            ), "target_share": 0.20},
-            {"section": "evidence", "purpose": "Develop selected concrete cases: action, object or context, and relevance to the role. Preserve supported tools and scope; avoid copying resume wording.", "target_share": 0.55},
-            {"section": "close", "purpose": "Close naturally without adding a new capability or recap. Invite further discussion, confirm only supported requirements, and state work rights in a separate sentence rather than splicing unrelated facts together.", "target_share": 0.10},
-        ],
+        "opening_contract": opening_contract,
+        "narrative_plan": slots,
     }

@@ -162,6 +162,7 @@ class GenerateDraftTests(unittest.TestCase):
         prompt = provider.call_args.args[0]
         self.assertIn('For fix_type "remove", delete', prompt)
         self.assertIn("only ground truth", prompt)
+        self.assertIn("Do not introduce any new claim", prompt)
         self.assertIn("government employer alone is not evidence", prompt)
         self.assertIn("Work rights: permanent resident", prompt)
         self.assertNotIn("Advanced Excel", fixed)
@@ -236,6 +237,47 @@ class GenerateDraftTests(unittest.TestCase):
             content, review = ai.repair_tailored_resume("word " * 760, "[]", "{}", "{}")
         self.assertEqual(len(content.split()), 700)
         self.assertEqual(reviewer.call_count, 2)
+        self.assertEqual(review["status"], "pass")
+
+    def test_bullet_limit_repair_is_monotonic_and_rejects_longer_candidate(self):
+        failed = {"status": "fail", "results": [{"issues": [{
+            "type": "work_experience_bullet_limit_exceeded", "severity": "major", "blocks_release": True,
+            "description": "The Work Experience bullet limit is exceeded.",
+        }]}]}
+        with patch.object(ai, "review_tailored_resume", return_value=failed) as reviewer, patch.object(
+            ai, "auto_fix_tailored_resume", return_value="word " * 51,
+        ) as fixer:
+            content, review = ai.repair_tailored_resume("word " * 50, "[]", "{}", "{}")
+        self.assertEqual(len(content.split()), 50)
+        self.assertEqual(reviewer.call_count, 1)
+        self.assertEqual(fixer.call_count, 1)
+        self.assertEqual(review["telemetry"]["repair_rounds"], 0)
+
+    def test_bullet_limit_repair_rejects_more_bullets_at_the_same_word_count(self):
+        failed = {"status": "fail", "results": [{"issues": [{
+            "type": "work_experience_bullet_limit_exceeded", "severity": "major", "blocks_release": True,
+        }]}]}
+        original = "## Work Experience\n- Alpha beta.\nGamma delta."
+        more_bullets = "## Work Experience\n- Alpha beta.\n- Gamma delta."
+        with patch.object(ai, "review_tailored_resume", return_value=failed), patch.object(
+            ai, "auto_fix_tailored_resume", return_value=more_bullets,
+        ):
+            content, review = ai.repair_tailored_resume(original, "[]", "{}", "{}")
+        self.assertEqual(content, original)
+        self.assertEqual(review["telemetry"]["repair_rounds"], 0)
+
+    def test_bullet_limit_repair_accepts_fewer_bullets_at_the_same_word_count(self):
+        failed = {"status": "fail", "results": [{"issues": [{
+            "type": "work_experience_bullet_limit_exceeded", "severity": "major", "blocks_release": True,
+        }]}]}
+        passed = {"status": "pass", "results": [{"issues": []}]}
+        original = "## Work Experience\n- Alpha beta.\n- Gamma delta."
+        fewer_bullets = "## Work Experience\n- Alpha beta.\nGamma delta."
+        with patch.object(ai, "review_tailored_resume", side_effect=[failed, passed]), patch.object(
+            ai, "auto_fix_tailored_resume", return_value=fewer_bullets,
+        ):
+            content, review = ai.repair_tailored_resume(original, "[]", "{}", "{}")
+        self.assertEqual(content, fewer_bullets)
         self.assertEqual(review["status"], "pass")
 
     def test_resume_repair_returns_early_when_clean(self):
@@ -936,7 +978,8 @@ November 2017 - January 2019
         self.assertIn("A summary or closing synthesis must not introduce a broader capability", prompt)
         self.assertIn("Do not take the union of different roles' actions", prompt)
         self.assertIn("supported by every cited source", prompt)
-        self.assertIn("develop no more than two concrete evidence anchors", prompt)
+        self.assertIn("use exactly the 1–3 evidence anchors supplied by summary_contract", prompt)
+        self.assertNotIn("A null max_bullets means no mechanical ceiling", prompt)
         self.assertIn("do not give each selected role its own summary sentence", prompt)
         self.assertIn("Key Skills as short capability labels", prompt)
         self.assertIn("Do not copy complete source actions, quantities or sentences into Key Skills", prompt)
@@ -965,6 +1008,9 @@ November 2017 - January 2019
         self.assertIn("The letter may omit availability entirely", prompt)
         self.assertIn("JD-only responsibility as the applicant's experience", prompt)
         self.assertIn("unsupported causal or motivational explanation", prompt)
+        self.assertIn("ask whether an applicant fact responds to the requirement", prompt)
+        self.assertIn("never require the letter to repeat the advertisement wording", prompt)
+        self.assertIn("evidence_id and narrative_slot", prompt)
         self.assertEqual(result["status"], "fail")
         self.assertEqual(result["results"][0]["issues"][0]["severity"], "major")
 
@@ -1719,7 +1765,7 @@ November 2017 - January 2019
         self.assertIn("Prefer a distinct comparable differentiator", prompt)
         self.assertIn("Do not convert analogous evidence into direct experience", prompt)
         self.assertIn("Do not add a causal explanation", prompt)
-        self.assertIn("avoid generic recap paragraphs", prompt)
+        self.assertIn("Avoid generic recap paragraphs", prompt)
         self.assertIn("Do not infer that listed activities happened concurrently", prompt)
         self.assertIn("JD may select or prioritise evidence", prompt)
         self.assertIn("explain relevance using only the selected CKB's own action, object, tool, context or scope", prompt)
@@ -1777,6 +1823,9 @@ November 2017 - January 2019
         self.assertIn("Attach each action phrase to its own employer", prompt)
         self.assertIn("Do not replace supported wording with a broader workflow descriptor", prompt)
         self.assertIn("Remove a Key Skills label when the same fact already appears", prompt)
+        self.assertIn("Use summary_contract for the target role", prompt)
+        self.assertIn("Use bullet_groups to compress only compatible facts", prompt)
+        self.assertIn("obey every evidence_disposition omission", prompt)
 
     def test_empty_resume_plan_does_not_fall_back_to_matched_evidence(self):
         with patch.object(ai.settings, "ai_provider", "deepseek"), patch.object(

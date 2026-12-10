@@ -49,7 +49,8 @@ class ContentQualityTests(unittest.TestCase):
         matches = normalise_match_result({"matches": [{"criteria_id": "C", "matched_evidence": [item["evidence_id"] for item in ckb], "match_type": "direct", "coverage": "strong"}]}, model, ckb)
         plan = build_resume_curation_plan(model, matches, ckb)
         self.assertEqual(len(plan["selected_evidence"]), 15)
-        self.assertIsNone(plan["roles"][0]["max_bullets"])
+        self.assertIsInstance(plan["roles"][0]["max_bullets"], int)
+        self.assertLessEqual(plan["roles"][0]["max_bullets"], plan["work_experience_bullet_limit"])
 
     def test_number_in_duty_is_not_an_employment_date(self):
         source = "Officer\nAgency\nPrepared 2024 budget reports.\nCoordinated visits for 30 delegates."

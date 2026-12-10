@@ -26,7 +26,7 @@ from .auth import get_current_user, require_admin_user
 from .backup import create_backup, list_backups, read_backup, restore_backup
 from .ckb import build_career_knowledge_base, career_knowledge_base_is_current, split_time_period, validate_career_knowledge_base
 from .config import settings
-from .cover_letter_plan import build_cover_letter_plan, selected_cover_letter_evidence_ids
+from .cover_letter_plan import build_cover_letter_plan, permitted_cover_letter_evidence_ids
 from .evidence_allocation import apply_selection_allocation, build_evidence_allocation
 from .evidence_matcher import match_cache_is_current, normalise_match_result
 from .database import create_db_and_tables, get_session
@@ -3410,18 +3410,24 @@ def generate_document(
             )
             if payload.document_type == "tailored_resume" else None
         )
-        resume_plan = build_resume_curation_plan(
-            json.loads(job_model_json), json.loads(evidence_matches_json), json.loads(ckb_source_json),
-            application_decision=decision, outcome_learning=outcome_learning,
-        )
         resume_limit = (stored_requirements.get("documents", {}).get("resume", {}).get("limit") or {})
+        maximum_words = 750
+        maximum_words_source = "product_default"
+        maximum_words_source_text = ""
         if resume_limit.get("scope") == "document" and resume_limit.get("constraint") in {"maximum", "exact"}:
             if resume_limit.get("unit") == "words":
-                resume_plan["maximum_words"] = resume_limit["value"]
-                resume_plan["maximum_words_source"] = "employer_explicit"
-                resume_plan["maximum_words_source_text"] = str(resume_limit.get("source_text") or "")
-            elif resume_limit.get("unit") == "pages":
-                resume_plan["maximum_pages"] = resume_limit["value"]
+                maximum_words = int(resume_limit["value"])
+                maximum_words_source = "employer_explicit"
+                maximum_words_source_text = str(resume_limit.get("source_text") or "")
+        resume_plan = build_resume_curation_plan(
+            json.loads(job_model_json), json.loads(evidence_matches_json), json.loads(ckb_source_json),
+            application_decision=decision, outcome_learning=outcome_learning, aggregate_experience=aggregate,
+            maximum_words=maximum_words, maximum_words_source=maximum_words_source,
+            maximum_words_source_text=maximum_words_source_text,
+        )
+        if (resume_limit.get("scope") == "document" and resume_limit.get("constraint") in {"maximum", "exact"}
+                and resume_limit.get("unit") == "pages"):
+            resume_plan["maximum_pages"] = resume_limit["value"]
         selection_plan_json = application.selection_plan_json or "{}"
         if not selection_criteria_context_required(stored_requirements):
             selection_plan_json = '{"schema_version":"1.0","items":[]}'
@@ -3459,7 +3465,7 @@ def generate_document(
             if payload.document_type == "cover_letter":
                 cover_letter_plan = build_cover_letter_plan(
                     json.loads(job_model_json), json.loads(evidence_matches_json), json.loads(ckb_source_json), profile,
-                    evidence_allocation=evidence_allocation,
+                    evidence_allocation=evidence_allocation, aggregate_experience=aggregate,
                 )
             content = generate_draft(
                 master_resume.source_text,
@@ -3515,7 +3521,7 @@ def generate_document(
             for evidence_id in item.get("matched_evidence") or []
         }
         if payload.document_type == "cover_letter" and cover_letter_plan:
-            allowed_evidence_ids = selected_cover_letter_evidence_ids(cover_letter_plan)
+            allowed_evidence_ids = permitted_cover_letter_evidence_ids(cover_letter_plan)
         if payload.document_type == "tailored_resume" and resume_plan:
             allowed_evidence_ids = selected_resume_evidence_ids(resume_plan)
         invalid_evidence_ids = set(metadata["used_experiences"]) - allowed_evidence_ids

@@ -1,0 +1,401 @@
+import json
+import unittest
+from datetime import date
+from types import SimpleNamespace
+
+from app.cover_letter_plan import (
+    build_cover_letter_plan,
+    cover_letter_contract_issues,
+    cover_letter_evidence_pack,
+)
+from app.evidence_allocation import build_evidence_allocation
+from app.ai import classify_resume_review_errors, reconcile_cover_letter_plan_findings, reconcile_resume_structure_findings
+from app.delivery_checks import aggregate_experience
+from app.reviewer_core import normalise_document_review
+from app.resume_plan import build_resume_curation_plan, evaluate_resume_quality, validate_resume_content
+
+
+def evidence(evidence_id, role, text, *, end="Dec 2025", organisation=None):
+    return {
+        "evidence_id": evidence_id,
+        "evidence_type": "experience",
+        "source_group_id": role,
+        "source_section": f"Work Experience > {organisation or 'Fictional Organisation'} > {role}",
+        "organization": organisation or "Fictional Organisation",
+        "role_title": role,
+        "source_text": text,
+        "action": text,
+        "time_period": {"start": "Jan 2024", "end": end},
+        "evidence_quality": "high",
+    }
+
+
+class BulletBudgetTests(unittest.TestCase):
+    def test_default_work_budget_assigns_integer_caps_and_records_every_overflow_decision(self):
+        criteria = [{"criteria_id": "C1", "criteria_text": "Project coordination", "criteria_type": "essential"}]
+        ckb = []
+        ids = []
+        for role_index in range(6):
+            for fact_index in range(5):
+                evidence_id = f"E{role_index}-{fact_index}"
+                text = (f"Coordinated 25 project records in Atlas for team {role_index}." if fact_index == 0 else
+                        f"Coordinated project task {fact_index} for team {role_index}.")
+                ckb.append(evidence(evidence_id, f"Project Role {role_index}", text, end=f"Dec {2025-role_index}"))
+                ids.append(evidence_id)
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ids, "match_type": "direct", "coverage": "strong"}]}
+
+        plan = build_resume_curation_plan({"job_identity": {"role_title": "Project Officer"}, "criteria": criteria}, matches, ckb)
+
+        visible = [role for role in plan["roles"] if role["include_role_header"]]
+        self.assertTrue(all(type(role["max_bullets"]) is int for role in visible))
+        self.assertEqual(sum(role["max_bullets"] for role in visible), 20)
+        self.assertEqual(set(plan["evidence_disposition"]), set(ids))
+        self.assertTrue(all(item["status"] in {"retained", "compressed", "omitted"} for item in plan["evidence_disposition"].values()))
+        numeric = [value for key, value in plan["evidence_disposition"].items() if key.endswith("-0")]
+        self.assertTrue(all(item["status"] != "omitted" for item in numeric))
+        self.assertTrue(all(item.get("reason_code") for item in plan["evidence_disposition"].values() if item["status"] != "retained"))
+
+    def test_incompatible_actions_are_not_combined_and_total_bullets_are_validated(self):
+        ckb = [
+            evidence("REPORT", "Coordinator", "Prepared monthly project reports."),
+            evidence("TRAVEL", "Coordinator", "Arranged international travel and transport."),
+        ]
+        model = {"job_identity": {"role_title": "Coordinator"}, "criteria": [{"criteria_id": "C1", "criteria_text": "Project coordination", "criteria_type": "essential"}]}
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["REPORT", "TRAVEL"], "match_type": "direct", "coverage": "strong"}]}
+        plan = build_resume_curation_plan(model, matches, ckb)
+        self.assertFalse(any(set(group["evidence_ids"]) == {"REPORT", "TRAVEL"} for group in plan["bullet_groups"]))
+
+        plan["work_experience_bullet_limit"] = 1
+        content = "## Professional Summary\nCoordinator\n## Key Skills\n- Reports\n## Work Experience\n### Coordinator\nFictional Organisation | Jan 2024 - Dec 2025\n- Prepared reports.\n- Arranged travel."
+        issues = validate_resume_content(content, plan, ["REPORT", "TRAVEL"])["issues"]
+        self.assertIn("work_experience_bullet_limit_exceeded", {item["code"] for item in issues})
+
+    def test_relevance_precedes_recency_and_sparse_input_is_not_padded(self):
+        criteria = [
+            {"criteria_id": "ESS", "criteria_text": "Project coordination", "criteria_type": "essential"},
+            {"criteria_id": "ADJ", "criteria_text": "Transferable administration", "criteria_type": "desirable"},
+        ]
+        ckb = []
+        direct_ids, adjacent_ids = [], []
+        for role, bucket, end in (("Recent Direct", direct_ids, "Dec 2026"), ("Recent Adjacent", adjacent_ids, "Dec 2026"),
+                                  ("Earlier Direct A", direct_ids, "Dec 2020"), ("Earlier Direct B", direct_ids, "Dec 2018")):
+            for index in range(8):
+                evidence_id = f"{role}-{index}"
+                bucket.append(evidence_id)
+                ckb.append(evidence(evidence_id, role, f"Coordinated distinct project item {index} for {role}.", end=end))
+        matches = {"matches": [
+            {"criteria_id": "ESS", "matched_evidence": direct_ids, "match_type": "direct", "coverage": "strong"},
+            {"criteria_id": "ADJ", "matched_evidence": adjacent_ids, "match_type": "inferred", "coverage": "partial"},
+        ]}
+        plan = build_resume_curation_plan({"job_identity": {"role_title": "Project Officer"}, "criteria": criteria}, matches, ckb)
+        caps = {role["role_marker"]: role["max_bullets"] for role in plan["roles"]}
+        self.assertGreater(caps["Recent Direct"], caps["Recent Adjacent"])
+
+        sparse = build_resume_curation_plan(
+            {"job_identity": {"role_title": "Officer"}, "criteria": criteria[:1]},
+            {"matches": [{"criteria_id": "ESS", "matched_evidence": ["ONE"], "match_type": "direct", "coverage": "strong"}]},
+            [evidence("ONE", "Only Role", "Coordinated one supported project fact across supplier schedules, records, meetings and action tracking.")],
+        )
+        self.assertEqual(sum(role["max_bullets"] for role in sparse["roles"]), 1)
+
+    def test_employer_word_limit_recalculates_capacity(self):
+        criteria = [{"criteria_id": "C1", "criteria_text": "Coordinate projects", "criteria_type": "essential"}]
+        ckb = [evidence(f"E{i}", f"Role {i // 5}", f"Coordinated project records number {i}.") for i in range(30)]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": [item["evidence_id"] for item in ckb], "match_type": "direct", "coverage": "strong"}]}
+        default = build_resume_curation_plan({"job_identity": {"role_title": "Officer"}, "criteria": criteria}, matches, ckb)
+        employer = build_resume_curation_plan(
+            {"job_identity": {"role_title": "Officer"}, "criteria": criteria}, matches, ckb,
+            maximum_words=600, maximum_words_source="employer_explicit", maximum_words_source_text="Maximum 600 words.",
+        )
+        self.assertLess(employer["work_experience_bullet_limit"], default["work_experience_bullet_limit"])
+        self.assertEqual(employer["maximum_words"], 600)
+
+    def test_date_numbers_are_not_distinctive_but_real_quantity_wins(self):
+        criteria = [{"criteria_id": "C1", "criteria_text": "Coordinate records", "criteria_type": "essential"}]
+        dated = [evidence(f"DATE{i}", "Officer", f"Coordinated records from Jan 2020 to Dec 2025 for case {chr(97 + i)}.") for i in range(21)]
+        quantified = evidence("QUANTITY", "Officer", "Coordinated 35 supplier records each week.")
+        ckb = dated + [quantified]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": [item["evidence_id"] for item in ckb], "match_type": "direct", "coverage": "strong"}]}
+        plan = build_resume_curation_plan({"job_identity": {"role_title": "Officer"}, "criteria": criteria}, matches, ckb)
+        self.assertEqual(plan["evidence_disposition"]["QUANTITY"]["status"], "retained")
+
+    def test_compression_requires_shared_action_and_object_and_records_no_content(self):
+        criteria = [{"criteria_id": "C1", "criteria_text": "Coordinate records", "criteria_type": "essential"}]
+        ckb = []
+        for role_index in range(9):
+            for fact_index in range(7):
+                text = f"Coordinated supplier records for case {role_index}-{fact_index}."
+                ckb.append(evidence(f"R{role_index}-{fact_index}", f"Role {role_index}", text))
+        ckb.append(evidence("INCOMPATIBLE", "Role 0", "Prepared travel bookings for visitors."))
+        blank = evidence("NO-CONTENT", "Role 0", "Context only.")
+        blank.update(action="", source_text="Context only.")
+        ckb.append(blank)
+        ids = [item["evidence_id"] for item in ckb]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ids, "match_type": "direct", "coverage": "strong"}]}
+        plan = build_resume_curation_plan({"job_identity": {"role_title": "Officer"}, "criteria": criteria}, matches, ckb)
+        disposition = plan["evidence_disposition"]
+        self.assertLessEqual(sum(role["max_bullets"] for role in plan["roles"]), 20)
+        self.assertTrue(any(value == {"status": "compressed", "reason_code": "compatible_same_role_fact"} for value in disposition.values()))
+        self.assertEqual(disposition["INCOMPATIBLE"], {"status": "omitted", "reason_code": "work_experience_capacity"})
+        self.assertEqual(disposition["NO-CONTENT"], {"status": "omitted", "reason_code": "no_bullet_content"})
+
+    def test_nine_roles_and_fifty_eight_facts_stay_at_or_below_twenty_bullets(self):
+        criteria = [{"criteria_id": "C1", "criteria_text": "Coordinate records", "criteria_type": "essential"}]
+        ckb = [evidence(f"E{i}", f"Role {i % 9}", f"Coordinated record group {i} for fictional projects.") for i in range(58)]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": [item["evidence_id"] for item in ckb], "match_type": "direct", "coverage": "strong"}]}
+        plan = build_resume_curation_plan({"job_identity": {"role_title": "Officer"}, "criteria": criteria}, matches, ckb)
+        self.assertLessEqual(sum(role["max_bullets"] for role in plan["roles"]), 20)
+
+    def test_role_limit_and_omitted_evidence_are_blocking_and_use_safe_fix(self):
+        plan = {
+            "required_sections": [], "work_experience_bullet_limit": 2,
+            "roles": [{"source_section": "Work > Fictional Organisation > Officer", "role_marker": "Officer", "employer_marker": "Fictional Organisation", "include_role_header": True, "max_bullets": 1}],
+            "selected_evidence": [{"evidence_id": "KEEP"}, {"evidence_id": "DROP"}],
+            "evidence_disposition": {"KEEP": {"status": "retained"}, "DROP": {"status": "omitted"}},
+        }
+        content = "## Work Experience\n### Officer\nFictional Organisation\n- First fact.\n- Second fact."
+        validation = validate_resume_content(content, plan, ["KEEP", "DROP"])
+        codes = {item["code"] for item in validation["issues"]}
+        self.assertTrue({"role_bullet_limit_exceeded", "omitted_evidence_used"} <= codes)
+        review = reconcile_resume_structure_findings({"results": []}, plan, validation["issues"], content)
+        fixes = {item["issue_type"]: item["fix_type"] for item in classify_resume_review_errors(review)}
+        self.assertEqual(fixes["role_bullet_limit_exceeded"], "compress_or_delete")
+        self.assertEqual(fixes["omitted_evidence_used"], "remove")
+
+    def test_summary_authorised_omitted_evidence_is_allowed_but_other_omitted_evidence_blocks(self):
+        plan = {
+            "required_sections": [], "roles": [],
+            "selected_evidence": [{"evidence_id": value} for value in ("ANCHOR", "ENVIRONMENT", "OTHER")],
+            "evidence_disposition": {
+                "ANCHOR": {"status": "omitted", "reason_code": "work_experience_capacity"},
+                "ENVIRONMENT": {"status": "omitted", "reason_code": "work_experience_capacity"},
+                "OTHER": {"status": "omitted", "reason_code": "work_experience_capacity"},
+            },
+            "summary_contract": {
+                "anchors": [{"evidence_ids": ["ANCHOR"]}],
+                "work_environment": {"evidence_ids": ["ENVIRONMENT"]},
+            },
+        }
+        allowed = validate_resume_content("## Work Experience\n", plan, ["ANCHOR", "ENVIRONMENT"])["issues"]
+        blocked = validate_resume_content("## Work Experience\n", plan, ["OTHER"])["issues"]
+        self.assertNotIn("omitted_evidence_used", {item["code"] for item in allowed})
+        finding = next(item for item in blocked if item["code"] == "omitted_evidence_used")
+        self.assertTrue(finding["blocks_release"])
+
+
+class SummaryContractTests(unittest.TestCase):
+    def test_summary_contract_uses_verified_identity_exact_aggregate_and_supported_anchors(self):
+        ckb = [evidence("ADMIN", "Executive Support Officer", "Coordinated project records and stakeholder reports, maintained action registers, prepared meeting papers, and followed up agreed actions with internal teams.", organisation="Department of Fictional Projects")]
+        model = {"job_identity": {"role_title": "Executive Support Officer"}, "criteria": [
+            {"criteria_id": "C1", "criteria_text": "Coordinate project records", "criteria_type": "essential"},
+        ]}
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["ADMIN"], "match_type": "direct", "coverage": "strong"}]}
+        aggregate = {"allowed_claim": "11+ years of total employment experience"}
+        plan = build_resume_curation_plan(model, matches, ckb, aggregate_experience=aggregate)
+
+        contract = plan["summary_contract"]
+        self.assertEqual(contract["target_role"], "Executive Support Officer")
+        self.assertEqual(contract["allowed_experience_claim"], aggregate["allowed_claim"])
+        self.assertEqual(len(contract["anchors"]), 1)
+        self.assertEqual(contract["work_environment"]["evidence_ids"], ["ADMIN"])
+
+        good = "## Professional Summary\nExecutive Support Officer with 11+ years of total employment experience coordinating project records."
+        bad = "## Professional Summary\nExecutive Support Officer with 12 years of Executive Support Officer experience coordinating project records."
+        self.assertFalse({"summary_target_role_missing", "summary_experience_claim_changed", "summary_tenure_attached_to_title"} &
+                         {issue["type"] for issue in evaluate_resume_quality(good, plan)["issues"]})
+        bad_types = {issue["type"] for issue in evaluate_resume_quality(bad, plan)["issues"]}
+        self.assertTrue({"summary_experience_claim_changed", "summary_tenure_attached_to_title"} <= bad_types)
+        word_types = {issue["type"] for issue in evaluate_resume_quality(
+            "## Professional Summary\nExecutive Support Officer with eleven years of Executive Support Officer experience.", plan,
+        )["issues"]}
+        self.assertTrue({"summary_experience_claim_changed", "summary_tenure_attached_to_title"} <= word_types)
+
+    def test_uncertain_aggregate_omits_tenure(self):
+        plan = build_resume_curation_plan({"job_identity": {"role_title": "Officer"}, "criteria": []}, {"matches": []}, [], aggregate_experience={"allowed_claim": None})
+        self.assertNotIn("allowed_experience_claim", plan["summary_contract"])
+        self.assertNotIn("work_environment", plan["summary_contract"])
+        self.assertEqual(plan["summary_contract"]["tenure_omitted_reason"], "aggregate_claim_unavailable")
+
+    def test_missing_verified_job_title_has_no_target_and_does_not_block(self):
+        plan = build_resume_curation_plan({"position_title": "Unverified Saved Title", "criteria": []}, {"matches": []}, [])
+        self.assertNotIn("target_role", plan["summary_contract"])
+        issues = evaluate_resume_quality("## Professional Summary\nEvidence-backed summary.", plan)["issues"]
+        self.assertNotIn("summary_target_role_missing", {item["type"] for item in issues})
+
+    def test_real_aggregate_output_enters_both_contracts(self):
+        ckb = [evidence("TENURE", "Project Officer", "Coordinated fictional project records.")]
+        ckb[0]["time_period"] = {"start": "Jan 2010", "end": "Dec 2021"}
+        aggregate = aggregate_experience(ckb, today=date(2026, 12, 9))
+        model = {"job_identity": {"role_title": "Project Officer"}, "criteria": [{"criteria_id": "C1", "criteria_text": "Coordinate records", "criteria_type": "essential"}]}
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["TENURE"], "match_type": "direct", "coverage": "strong"}]}
+        resume = build_resume_curation_plan(model, matches, ckb, aggregate_experience=aggregate)
+        letter = build_cover_letter_plan(model, matches, ckb, aggregate_experience=aggregate)
+        self.assertEqual(aggregate["allowed_claim"], "11+ years of total employment experience")
+        self.assertEqual(resume["summary_contract"]["allowed_experience_claim"], aggregate["allowed_claim"])
+        self.assertEqual(letter["opening_contract"]["allowed_experience_claim"], aggregate["allowed_claim"])
+
+
+class CoverLetterNarrativeTests(unittest.TestCase):
+    def setUp(self):
+        self.model = {"job_identity": {
+            "role_title": "Project Officer", "department_full_name": "Department of Fictional Services",
+            "position_number": "POS-100", "location": "Example City",
+        }, "criteria": [
+            {"criteria_id": "C1", "criteria_text": "Coordinate stakeholder meetings and actions", "criteria_type": "essential"},
+            {"criteria_id": "C2", "criteria_text": "Maintain accurate project records", "criteria_type": "essential"},
+            {"criteria_id": "C3", "criteria_text": "Prepare clear reports", "criteria_type": "essential"},
+        ]}
+        self.ckb = [
+            evidence("STRONG", "Project Coordinator", "Coordinated stakeholder meetings and action registers.", end="Dec 2025", organisation="Fictional Projects"),
+            evidence("GOV", "Administration Officer", "Maintained project records in a public-sector department.", end="Nov 2026", organisation="Department of Fictional Administration"),
+            evidence("EARLY", "Reporting Assistant", "Prepared clear monthly reports.", end="Dec 2020", organisation="Fictional Reports"),
+        ]
+        self.matches = {"matches": [
+            {"criteria_id": "C1", "matched_evidence": ["STRONG"], "match_type": "direct", "coverage": "strong"},
+            {"criteria_id": "C2", "matched_evidence": ["GOV"], "match_type": "direct", "coverage": "strong"},
+            {"criteria_id": "C3", "matched_evidence": ["EARLY"], "match_type": "direct", "coverage": "strong"},
+        ]}
+
+    def test_six_ordered_slots_assign_top_priorities_and_distinct_recent_public_source(self):
+        resume = {"selected_evidence": [{"evidence_id": value, "curation_action": "feature", "evidence_framing": "direct"} for value in ("STRONG", "GOV", "EARLY")]}
+        allocation = build_evidence_allocation(resume, {"items": []}, self.ckb, {"requirements": []})
+        profile = SimpleNamespace(target_direction="", motivation="", writing_tone="natural_professional", preferences_notes="")
+        plan = build_cover_letter_plan(self.model, self.matches, self.ckb, profile, evidence_allocation=allocation,
+                                       aggregate_experience={"allowed_claim": "9+ years of total employment experience"})
+        slots = plan["narrative_plan"]
+        self.assertEqual([slot["section"] for slot in slots], [
+            "opening", "strongest_relevant_experience", "stakeholder_coordination",
+            "recent_public_sector_experience", "earlier_experience", "motivation_and_close",
+        ])
+        self.assertTrue(all("required" in slot and "selected_evidence_ids" in slot and "allowed_job_identity_fields" in slot and "sentence_budget" in slot for slot in slots))
+        self.assertEqual(next(slot for slot in slots if slot["section"] == "recent_public_sector_experience")["selected_evidence_ids"], ["GOV"])
+        self.assertNotEqual(next(slot for slot in slots if slot["section"] == "strongest_relevant_experience")["selected_evidence_ids"], ["GOV"])
+        assigned = [criterion for slot in slots for criterion in slot.get("assigned_priority_ids", [])]
+        self.assertEqual(sorted(assigned), ["C1", "C2", "C3"])
+        priority_by_id = {item["criteria_id"]: item for item in plan["priorities"]}
+        self.assertTrue(all(
+            set(slot["selected_evidence_ids"]) & set(priority_by_id[criterion]["candidate_evidence_ids"])
+            for slot in slots for criterion in slot.get("assigned_priority_ids", [])
+        ))
+        self.assertEqual(plan["opening_contract"]["allowed_experience_claim"], "9+ years of total employment experience")
+
+    def test_copied_job_wording_is_advisory_and_applicant_fact_instruction_is_used(self):
+        plan = build_cover_letter_plan(self.model, self.matches, self.ckb)
+        copied = "I coordinate stakeholder meetings and actions for the advertised role."
+        issues = cover_letter_contract_issues(copied, self.ckb, plan)
+        repeated = [item for item in issues if item["type"] == "jd_wording_repeated"]
+        self.assertEqual(len(repeated), 1)
+        self.assertFalse(repeated[0]["blocks_release"])
+        self.assertIn("applicant fact", repeated[0]["recommended_action"].lower())
+        quoted = 'The advertisement states "coordinate stakeholder meetings and actions".'
+        self.assertNotIn("jd_wording_repeated", {item["type"] for item in cover_letter_contract_issues(quoted, self.ckb, plan)})
+
+    def test_cover_letter_tenure_cannot_be_attached_to_a_title(self):
+        plan = build_cover_letter_plan(
+            self.model, self.matches, self.ckb,
+            aggregate_experience={"allowed_claim": "9+ years of total employment experience"},
+        )
+        good = "I offer 9+ years of total employment experience."
+        bad = "I offer 9+ years of Project Officer experience."
+        self.assertFalse(any("duration" in item["description"] for item in cover_letter_contract_issues(good, self.ckb, plan)))
+        self.assertTrue(any("specific title" in item["description"] for item in cover_letter_contract_issues(bad, self.ckb, plan)))
+
+    def test_tenure_checks_opening_only_and_recognises_number_words(self):
+        plan = build_cover_letter_plan(
+            self.model, self.matches, self.ckb,
+            aggregate_experience={"allowed_claim": "11+ years of total employment experience"},
+        )
+        late_body = "I offer 11+ years of total employment experience.\n\nA referee described eleven years of service in another context."
+        bad_opening = "I offer eleven years of Project Officer experience.\n\nI coordinated fictional records."
+        self.assertFalse(any("specific title" in item["description"] for item in cover_letter_contract_issues(late_body, self.ckb, plan)))
+        self.assertTrue(any("specific title" in item["description"] for item in cover_letter_contract_issues(bad_opening, self.ckb, plan)))
+
+    def test_public_sector_detection_uses_employer_and_prefers_current_record(self):
+        private = evidence("PRIVATE", "Coordinator", "Liaised with Department of Fictional Services while coordinating schedules, records, reports, and action registers.", organisation="Fictional Private Ltd")
+        older = evidence("OLD-GOV", "Officer", "Maintained records, prepared reports, coordinated meetings, and followed up actions.", end="Dec 2024", organisation="Department of Fictional Records")
+        current = evidence("CURRENT-GOV", "Officer", "Coordinated actions, maintained registers, prepared reports, and followed up stakeholder decisions.", end="", organisation="Fictional Public Service")
+        ckb = [private, older, current]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["PRIVATE", "OLD-GOV", "CURRENT-GOV"], "match_type": "direct", "coverage": "strong"}]}
+        model = {"job_identity": {"role_title": "Officer"}, "criteria": [{"criteria_id": "C1", "criteria_text": "Coordinate actions", "criteria_type": "essential"}]}
+        plan = build_cover_letter_plan(model, matches, ckb)
+        slot = next(item for item in plan["narrative_plan"] if item["section"] == "recent_public_sector_experience")
+        self.assertEqual(slot["selected_evidence_ids"], ["CURRENT-GOV"])
+        self.assertNotIn("PRIVATE", slot["selected_evidence_ids"])
+        resume = build_resume_curation_plan(model, matches, ckb)
+        self.assertNotIn("PRIVATE", resume["summary_contract"]["work_environment"]["evidence_ids"])
+        self.assertIn("CURRENT-GOV", resume["summary_contract"]["work_environment"]["evidence_ids"])
+
+    def test_no_public_employer_marks_recent_slot_not_available(self):
+        private = evidence("PRIVATE", "Coordinator", "Worked with Department of Fictional Services.", organisation="Fictional Private Ltd")
+        model = {"job_identity": {"role_title": "Officer"}, "criteria": [{"criteria_id": "C1", "criteria_text": "Coordinate actions", "criteria_type": "essential"}]}
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["PRIVATE"], "match_type": "direct", "coverage": "strong"}]}
+        plan = build_cover_letter_plan(model, matches, [private])
+        slot = next(item for item in plan["narrative_plan"] if item["section"] == "recent_public_sector_experience")
+        self.assertEqual(slot["status"], "not_available")
+        self.assertEqual(slot["selected_evidence_ids"], [])
+
+    def test_long_public_employer_name_is_detected_from_organization_or_source_section(self):
+        employer = "Department of Fictional Communities - Disability Services, Example State Government"
+        explicit = evidence("EXPLICIT", "Finance Admin", "Maintained finance records and reconciled fictional invoices.", organisation=employer)
+        section_only = evidence("SECTION", "Finance Admin", "Prepared finance reports and tracked fictional payments.", organisation=employer)
+        section_only["organization"] = ""
+        section_only["source_section"] = f"Work Experience > {employer} > Finance Admin"
+        model = {"job_identity": {"role_title": "Project Officer"}, "criteria": [
+            {"criteria_id": "C1", "criteria_text": "Maintain accurate finance records", "criteria_type": "essential"},
+        ]}
+        for item in (explicit, section_only):
+            with self.subTest(evidence_id=item["evidence_id"]):
+                matches = {"matches": [{"criteria_id": "C1", "matched_evidence": [item["evidence_id"]], "match_type": "direct", "coverage": "strong"}]}
+                plan = build_cover_letter_plan(model, matches, [item])
+                slot = next(value for value in plan["narrative_plan"] if value["section"] == "recent_public_sector_experience")
+                self.assertEqual(slot["selected_evidence_ids"], [item["evidence_id"]])
+
+
+class CrossDocumentEvidenceTests(unittest.TestCase):
+    def test_policy_labels_relevant_resume_candidate_and_pack_exposes_only_permitted_ids(self):
+        model = {"criteria": [{"criteria_id": "C1", "criteria_text": "Stakeholder coordination", "criteria_type": "essential"}]}
+        ckb = [evidence("SELECTED", "Officer", "Coordinated stakeholders across project meetings and documented actions."), evidence("OTHER", "Coordinator", "Coordinated stakeholder actions across supplier and team meetings."), evidence("CANDIDATE", "Assistant", "Coordinated stakeholders."), evidence("UNRELATED", "Clerk", "Filed archives.")]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["SELECTED", "OTHER", "CANDIDATE"], "match_type": "direct", "coverage": "strong"}]}
+        resume = {"selected_evidence": [{"evidence_id": "CANDIDATE", "curation_action": "feature", "evidence_framing": "direct"}]}
+        allocation = build_evidence_allocation(resume, {"items": []}, ckb, {"requirements": []})
+        plan = build_cover_letter_plan(model, matches, ckb, evidence_allocation=allocation)
+        policy = plan["document_evidence_policy"]
+        self.assertIn("CANDIDATE", policy["candidate"])
+        self.assertIn("UNRELATED", policy["prohibited"])
+        pack = cover_letter_evidence_pack(json.dumps(ckb), json.dumps(plan))
+        self.assertEqual({item["evidence_id"] for item in pack}, set(policy["selected"]) | set(policy["candidate"]))
+        self.assertEqual({item["_document_evidence_status"] for item in pack}, {"selected", "candidate"})
+
+    def test_candidate_use_is_advisory_but_prohibited_use_stays_blocking(self):
+        plan = {"priorities": [], "document_evidence_policy": {
+            "selected": ["SELECTED"], "candidate": ["CANDIDATE"], "prohibited": ["PROHIBITED"],
+        }, "narrative_plan": [{"section": "strongest_relevant_experience", "candidate_evidence_ids": ["CANDIDATE"]}]}
+        raw = {"status": "fail", "issues": [
+            {"type": "unmatched_evidence_used", "description": "Candidate source used.", "evidence_id": "CANDIDATE", "narrative_slot": "strongest_relevant_experience", "location": "paragraph", "recommended_action": "Remove it."},
+            {"type": "unmatched_evidence_used", "description": "Prohibited source used.", "evidence_id": "PROHIBITED", "location": "paragraph", "recommended_action": "Remove it."},
+        ]}
+        review = reconcile_cover_letter_plan_findings(normalise_document_review(raw, "cover_letter"), plan)
+        issues = review["results"][0]["issues"]
+        candidate = next(item for item in issues if item.get("evidence_id") == "CANDIDATE")
+        prohibited = next(item for item in issues if item.get("evidence_id") == "PROHIBITED")
+        self.assertEqual(candidate["type"], "plan_deviation")
+        self.assertFalse(candidate["blocks_release"])
+        self.assertEqual(prohibited["type"], "unmatched_evidence_used")
+        self.assertTrue(prohibited["blocks_release"])
+
+    def test_candidate_used_outside_its_declared_slot_remains_blocking(self):
+        plan = {"priorities": [], "document_evidence_policy": {"selected": [], "candidate": ["CANDIDATE"], "prohibited": []},
+                "narrative_plan": [{"section": "stakeholder_coordination", "candidate_evidence_ids": ["CANDIDATE"]}]}
+        raw = {"status": "fail", "issues": [{
+            "type": "unmatched_evidence_used", "description": "Candidate used in another slot.",
+            "evidence_id": "CANDIDATE", "narrative_slot": "earlier_experience",
+            "location": "paragraph", "recommended_action": "Remove it.",
+        }]}
+        review = reconcile_cover_letter_plan_findings(normalise_document_review(raw, "cover_letter"), plan)
+        issue = review["results"][0]["issues"][0]
+        self.assertEqual(issue["type"], "unmatched_evidence_used")
+        self.assertTrue(issue["blocks_release"])
+
+
+if __name__ == "__main__":
+    unittest.main()
