@@ -12,7 +12,7 @@ from app.evidence_allocation import build_evidence_allocation
 from app.ai import classify_resume_review_errors, reconcile_cover_letter_plan_findings, reconcile_resume_structure_findings
 from app.delivery_checks import aggregate_experience
 from app.reviewer_core import normalise_document_review
-from app.resume_plan import build_resume_curation_plan, evaluate_resume_quality, validate_resume_content
+from app.resume_plan import _apply_bullet_budget, build_resume_curation_plan, evaluate_resume_quality, validate_resume_content
 
 
 def evidence(evidence_id, role, text, *, end="Dec 2025", organisation=None):
@@ -31,6 +31,43 @@ def evidence(evidence_id, role, text, *, end="Dec 2025", organisation=None):
 
 
 class BulletBudgetTests(unittest.TestCase):
+    def test_recent_and_recent_public_roles_receive_three_bullets_without_exceeding_capacity(self):
+        criteria = [
+            {"criteria_id": "C1", "criteria_text": "Coordinate fictional records", "criteria_type": "essential"},
+            {"criteria_id": "C2", "criteria_text": "Prepare fictional reports", "criteria_type": "essential"},
+        ]
+        ckb = []
+        role_specs = (
+            ("Newest Role", "Dec 2026", "Fictional Company", 4),
+            ("Public Role", "Dec 2025", "Department of Fictional Services", 4),
+            ("Sparse Role", "Dec 2024", "Fictional Company", 2),
+            ("Older Role", "Dec 2023", "Fictional Company", 8),
+            ("Older Support A", "Dec 2022", "Fictional Company", 8),
+            ("Older Support B", "Dec 2021", "Fictional Company", 8),
+        )
+        for role, end, organisation, count in role_specs:
+            ckb.extend(evidence(f"{role}-{index}", role, f"Coordinated fictional record set {index}.", end=end, organisation=organisation)
+                       for index in range(count))
+        roles = []
+        for order, (role, end, organisation, _count) in enumerate(role_specs):
+            items = [item for item in ckb if item["role_title"] == role]
+            roles.append({"role_marker": role, "source_section": items[0]["source_section"], "display_period": end,
+                          "source_order": order, "include_role_header": True,
+                          "selected_evidence_ids": [item["evidence_id"] for item in items]})
+        evidence_by_id = {item["evidence_id"]: item for item in ckb}
+        support = {
+            item["evidence_id"]: (
+                [("C1", "desirable", "adjacent")]
+                if item["role_title"] in {"Newest Role", "Public Role", "Sparse Role"}
+                else [("C1", "essential", "direct"), ("C2", "essential", "direct")]
+            ) for item in ckb
+        }
+        capacity, _groups, _disposition = _apply_bullet_budget(roles, evidence_by_id, support, 430)
+        caps = {role["role_marker"]: role["max_bullets"] for role in roles}
+        self.assertGreaterEqual(caps["Newest Role"], 3)
+        self.assertGreaterEqual(caps["Public Role"], 3)
+        self.assertLessEqual(caps["Sparse Role"], 2)
+        self.assertLessEqual(sum(caps.values()), capacity)
     def test_default_work_budget_assigns_integer_caps_and_records_every_overflow_decision(self):
         criteria = [{"criteria_id": "C1", "criteria_text": "Project coordination", "criteria_type": "essential"}]
         ckb = []
@@ -184,6 +221,41 @@ class BulletBudgetTests(unittest.TestCase):
 
 
 class SummaryContractTests(unittest.TestCase):
+    def test_summary_contract_checks_first_sentence_length_and_bullet_copying(self):
+        plan = {"summary_contract": {"target_role": "Fictional Project Officer",
+                                      "allowed_experience_claim": "11+ years of total employment experience"},
+                "roles": [], "source_groups": [], "selected_evidence": []}
+        cases = {
+            "missing_role": "## Professional Summary\n11+ years of total employment experience supporting projects.",
+            "role_second": "## Professional Summary\n11+ years of total employment experience supporting projects. Fictional Project Officer.",
+            "missing_tenure": "## Professional Summary\nFictional Project Officer supporting projects.",
+        }
+        self.assertIn("summary_target_role_missing", {x["type"] for x in evaluate_resume_quality(cases["missing_role"], plan)["issues"]})
+        self.assertIn("summary_target_role_missing", {x["type"] for x in evaluate_resume_quality(cases["role_second"], plan)["issues"]})
+        self.assertIn("summary_experience_claim_missing", {x["type"] for x in evaluate_resume_quality(cases["missing_tenure"], plan)["issues"]})
+        long_summary = "## Professional Summary\nFictional Project Officer with 11+ years of total employment experience " + " ".join(["supported"] * 65)
+        long_issue = next(x for x in evaluate_resume_quality(long_summary, plan)["issues"] if x["type"] == "summary_too_long")
+        self.assertFalse(long_issue["blocks_release"])
+        copied = ("## Professional Summary\nFictional Project Officer with 11+ years of total employment experience coordinated fictional monthly project records accurately.\n"
+                  "## Work Experience\n### Officer\nFictional Organisation\n- Coordinated fictional monthly project records accurately.")
+        copy_issue = next(x for x in evaluate_resume_quality(copied, plan)["issues"] if x["type"] == "summary_bullet_repetition")
+        self.assertFalse(copy_issue["blocks_release"])
+        good = "## Professional Summary\nFictional Project Officer with 11+ years of total employment experience supporting evidence-based coordination."
+        guarded = {"summary_target_role_missing", "summary_experience_claim_missing", "summary_too_long", "summary_bullet_repetition"}
+        self.assertFalse(guarded & {x["type"] for x in evaluate_resume_quality(good, plan)["issues"]})
+    def test_deterministic_resume_limits_survive_review_normalisation(self):
+        raw = {"status": "fail", "issues": [
+            {"type": name, "description": "Synthetic deterministic failure.",
+             "recommended_action": "Compress or delete.", "blocks_release": True}
+            for name in ("omitted_evidence_used", "work_experience_bullet_limit_exceeded", "role_bullet_limit_exceeded")
+        ]}
+        review = normalise_document_review(raw, "tailored_resume")
+        findings = review["results"][0]["issues"]
+        self.assertEqual([item["type"] for item in findings], [
+            "omitted_evidence_used", "work_experience_bullet_limit_exceeded", "role_bullet_limit_exceeded",
+        ])
+        self.assertTrue(all(item["blocks_release"] for item in findings))
+
     def test_summary_contract_uses_verified_identity_exact_aggregate_and_supported_anchors(self):
         ckb = [evidence("ADMIN", "Executive Support Officer", "Coordinated project records and stakeholder reports, maintained action registers, prepared meeting papers, and followed up agreed actions with internal teams.", organisation="Department of Fictional Projects")]
         model = {"job_identity": {"role_title": "Executive Support Officer"}, "criteria": [
@@ -236,6 +308,21 @@ class SummaryContractTests(unittest.TestCase):
 
 
 class CoverLetterNarrativeTests(unittest.TestCase):
+    def test_cover_letter_length_and_requirement_recap_are_advisory(self):
+        plan = {"priorities": [{"criteria_id": "C1", "requirement": "Maintain fictional records accurately",
+                                  "match_type": "direct", "coverage": "strong", "selected_evidence_ids": []}],
+                "selected_evidence": [], "job_identity": {}}
+        long_letter = " ".join(["word"] * 451)
+        issue = next(x for x in cover_letter_contract_issues(long_letter, [], plan) if x["type"] == "cover_letter_too_long")
+        self.assertFalse(issue["blocks_release"])
+        for opening in ("The advertised role requires", "The role requires", "The position requires"):
+            issues = cover_letter_contract_issues(f"Dear Hiring Manager\n\n{opening} careful coordination.", [], plan)
+            repeated = next(x for x in issues if x["type"] == "jd_wording_repeated")
+            self.assertFalse(repeated["blocks_release"])
+        quoted = cover_letter_contract_issues('Dear Hiring Manager\n\nThe advertisement states "The role requires careful coordination".', [], plan)
+        normal = cover_letter_contract_issues("Dear Hiring Manager\n\nI coordinated fictional records for a project team.", [], plan)
+        self.assertNotIn("jd_wording_repeated", {x["type"] for x in quoted})
+        self.assertNotIn("jd_wording_repeated", {x["type"] for x in normal})
     def setUp(self):
         self.model = {"job_identity": {
             "role_title": "Project Officer", "department_full_name": "Department of Fictional Services",

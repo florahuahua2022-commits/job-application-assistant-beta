@@ -360,7 +360,8 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
     summary_contract = plan.get("summary_contract") or {}
     target_role = str(summary_contract.get("target_role") or "").strip()
     allowed_claim = str(summary_contract.get("allowed_experience_claim") or "").strip()
-    if summary and target_role and _normalise_identity_text(target_role) not in _normalise_identity_text(summary):
+    first_summary_sentence = next((value.strip() for value in re.split(r"(?<=[.!?])\s+", summary) if value.strip()), "")
+    if summary and target_role and _normalise_identity_text(target_role) not in _normalise_identity_text(first_summary_sentence):
         issues.append({
             "type": "summary_target_role_missing", "severity": "major", "blocks_release": True,
             "description": "The Professional Summary omits the verified target role.",
@@ -370,6 +371,13 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
     year_number = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
     year_claims = re.findall(rf"(?i)\b{year_number}\+?\s+years?\b[^.!?\n]{{0,80}}", summary)
     if allowed_claim:
+        if _normalise_identity_text(allowed_claim) not in _normalise_identity_text(first_summary_sentence):
+            issues.append({
+                "type": "summary_experience_claim_missing", "severity": "major", "blocks_release": True,
+                "description": "The first Professional Summary sentence omits the permitted experience-duration wording.",
+                "location": "Professional Summary", "evidence": allowed_claim,
+                "recommended_action": "Use the aggregate allowed claim exactly in the first sentence.",
+            })
         if _normalise_identity_text(allowed_claim) not in _normalise_identity_text(summary) and year_claims:
             issues.append({
                 "type": "summary_experience_claim_changed", "severity": "major", "blocks_release": True,
@@ -396,18 +404,27 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
             "recommended_action": "Remove the duration claim.",
         })
     summary_sentences = [value.strip() for value in re.split(r"(?<=[.!?])\s+", summary) if value.strip()]
+    if len(re.findall(r"\b[\w'-]+\b", summary)) > 70:
+        issues.append({"type": "summary_too_long", "severity": "advisory", "blocks_release": False,
+                       "description": "The Professional Summary exceeds the 70-word product guideline.",
+                       "location": "Professional Summary",
+                       "recommended_action": "Shorten the Summary without adding new content."})
+    work_bullets = re.findall(r"(?m)^\s*[-*+]\s+(.+)$", sections.get("Work Experience", ""))
+    for sentence in summary_sentences:
+        words = re.findall(r"[a-z0-9]+", sentence.casefold())
+        grams = {tuple(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
+        repeated = False
+        for bullet in work_bullets:
+            bullet_words = re.findall(r"[a-z0-9]+", bullet.casefold())
+            bullet_grams = {tuple(bullet_words[i:i + 5]) for i in range(max(0, len(bullet_words) - 4))}
+            repeated |= bool(grams & bullet_grams)
+        if repeated:
+            issues.append({"type": "summary_bullet_repetition", "severity": "advisory", "blocks_release": False,
+                           "description": "The Professional Summary closely repeats a Work Experience bullet.",
+                           "location": "Professional Summary",
+                           "recommended_action": "Summarise the supported theme instead of copying the bullet."})
+            break
     if summary_sentences:
-        first_word = (re.search(r"[A-Za-z][A-Za-z'-]*", summary_sentences[0]) or [""])[0].casefold()
-        action_led = first_word not in {"experienced", "professional", "administrator", "officer"} and (
-            first_word.endswith("ed") or first_word in {"built", "led", "made", "ran", "wrote"}
-        )
-        if not action_led:
-            issues.append({
-                "type": "ai_tone", "severity": "major", "blocks_release": True,
-                "description": "The Professional Summary must open with a concrete supported action, not a role label or broad identity phrase.",
-                "location": "Professional Summary", "evidence": summary_sentences[0], "owner": "system_rewrite",
-                "recommended_action": "Start with a selected evidence action and retain its employer or setting in the same sentence.",
-            })
         employers = [_normalise_identity_text(role.get("employer_marker")) for role in plan.get("roles") or []]
         groups_by_employer = {
             _normalise_identity_text(role.get("employer_marker")): [
@@ -641,8 +658,22 @@ def _apply_bullet_budget(
 
     eligible = [evidence_id for evidence_id in role_by_id if _has_bullet_content(evidence_by_id[evidence_id])]
     chosen: list[str] = []
+    recent_roles = []
+    if visible:
+        recent_roles.append(max(visible, key=lambda role: (_date_value(role.get("display_period")), -role.get("source_order", 0))))
+    public_roles = [role for role in visible if any(
+        is_public_employer(evidence_by_id[evidence_id])
+        for evidence_id in role.get("selected_evidence_ids") or [] if evidence_id in evidence_by_id
+    )]
+    if public_roles:
+        public_role = max(public_roles, key=lambda role: (_date_value(role.get("display_period")), -role.get("source_order", 0)))
+        if public_role not in recent_roles:
+            recent_roles.append(public_role)
+    for role in recent_roles:
+        options = sorted((evidence_id for evidence_id in eligible if role_by_id[evidence_id] is role), key=rank, reverse=True)
+        chosen.extend(options[:min(3, len(options), max(0, capacity - len(chosen)))])
     for role in visible:
-        options = [evidence_id for evidence_id in eligible if role_by_id[evidence_id] is role]
+        options = [evidence_id for evidence_id in eligible if role_by_id[evidence_id] is role and evidence_id not in chosen]
         if options and len(chosen) < capacity:
             chosen.append(max(options, key=rank))
     for evidence_id in sorted((value for value in eligible if value not in chosen), key=rank, reverse=True):

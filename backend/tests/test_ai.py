@@ -9,6 +9,7 @@ from unittest.mock import patch
 from openai import APIConnectionError
 
 from app import ai
+from app.reviewer_core import normalise_document_review
 
 
 class GenerateDraftTests(unittest.TestCase):
@@ -181,6 +182,27 @@ class GenerateDraftTests(unittest.TestCase):
         self.assertEqual(reviewer.call_count, 3)
         self.assertEqual(fixer.call_count, 2)
         self.assertEqual(review["generation_status"], "needs_review")
+
+    def test_version_scoring_prefers_limit_compliant_candidate_over_lower_issue_count(self):
+        def content(count):
+            return "## Work Experience\n### Officer\nFictional Organisation\n" + "\n".join(
+                f"- Supported fictional task {index}." for index in range(count)
+            )
+        def review(types):
+            return normalise_document_review({"status": "fail", "issues": [
+                {"type": issue_type, "description": f"Synthetic {issue_type} finding {index}.",
+                 "recommended_action": "Correct the synthetic finding."}
+                for index, issue_type in enumerate(types)
+            ]}, "tailored_resume")
+        reviews = [
+            review(["unsupported_claim"] * 5),
+            review(["unsupported_claim"] * 3 + ["work_experience_bullet_limit_exceeded", "role_bullet_limit_exceeded"]),
+            review(["unsupported_claim"] * 4),
+        ]
+        candidates = iter([content(21), content(20)])
+        chosen, result = ai._repair_document(content(20), lambda _: reviews.pop(0), lambda *_: next(candidates), 2)
+        self.assertEqual(chosen, content(20))
+        self.assertEqual(result["selected_round"], 2)
 
     def test_product_limit_warning_does_not_trigger_repair(self):
         warning = {"status": "pass", "results": [{"issues": [{
@@ -971,14 +993,15 @@ November 2017 - January 2019
         self.assertIn("specific supported scope", prompt)
         self.assertIn("Do not call an experience recent", prompt)
         self.assertIn("one section only", prompt)
-        self.assertIn("Do not open the summary with generic", prompt)
+        self.assertIn("Its first sentence must contain summary_contract.target_role", prompt)
+        self.assertNotIn("Do not open the summary with generic", prompt)
         self.assertIn("JD may select or prioritise evidence", prompt)
         self.assertIn("explain relevance using only the selected CKB's own action, object, tool, context or scope", prompt)
         self.assertIn("If the explanation needs a JD-only noun, duty, causal link or role requirement", prompt)
         self.assertIn("A summary or closing synthesis must not introduce a broader capability", prompt)
         self.assertIn("Do not take the union of different roles' actions", prompt)
         self.assertIn("supported by every cited source", prompt)
-        self.assertIn("use exactly the 1–3 evidence anchors supplied by summary_contract", prompt)
+        self.assertIn("Use exactly the 1–3 evidence anchors supplied by summary_contract", prompt)
         self.assertNotIn("A null max_bullets means no mechanical ceiling", prompt)
         self.assertIn("do not give each selected role its own summary sentence", prompt)
         self.assertIn("Key Skills as short capability labels", prompt)
@@ -1759,6 +1782,8 @@ November 2017 - January 2019
         prompt = provider.call_args.args[0]
         self.assertIn("COVER LETTER PLAN", prompt)
         self.assertIn("role_and_organisation_alignment", prompt)
+        self.assertIn("body sections follow narrative_plan slots", prompt)
+        self.assertNotIn("three focused body paragraphs", prompt)
         self.assertIn("follow the COVER LETTER PLAN as authoritative", prompt)
         self.assertIn("when Selection Criteria is embedded", prompt)
         self.assertIn("If motivation is absent or 'Not provided'", prompt)

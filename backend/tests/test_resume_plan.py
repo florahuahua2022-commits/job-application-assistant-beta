@@ -149,7 +149,7 @@ Records
 Experience
 """
 
-        self.assertIn("ai_tone", {item["type"] for item in evaluate_resume_quality(generic, plan)["issues"]})
+        self.assertNotIn("ai_tone", {item["type"] for item in evaluate_resume_quality(generic, plan)["issues"]})
         self.assertIn("unsupported_inference", {item["type"] for item in evaluate_resume_quality(mixed, plan)["issues"]})
 
     def test_summary_contract_accepts_clause_scoped_multiple_employers(self):
