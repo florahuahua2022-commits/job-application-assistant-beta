@@ -98,5 +98,6 @@ class SkillsClauseReviewTests(unittest.TestCase):
                 review = {"status": "pass", "results": [{"issues": [{"type": kind,
                     "description": "Technical Skills omits PrismArchive.", "grounding_status": "unverified"}]}]}
                 result = normalise_saved_review(review, ckb=None, plan=self.plan)
-                self.assertEqual(result["status"], "fail")
-                self.assertTrue(result["results"][0]["issues"][0]["blocks_release"])
+                expected_block = kind != "generation_under_utilized"
+                self.assertEqual(result["status"], "fail" if expected_block else "pass")
+                self.assertEqual(result["results"][0]["issues"][0]["blocks_release"], expected_block)

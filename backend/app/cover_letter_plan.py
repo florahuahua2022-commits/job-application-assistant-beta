@@ -87,6 +87,40 @@ def _opening_paragraph(content: str) -> str:
     return next((value for value in paragraphs if re.search(r"\b(?:I|my|me)\b", value, re.I)), paragraphs[0] if paragraphs else "")
 
 
+def ensure_cover_letter_opening(content: str, plan: dict[str, Any]) -> str:
+    identity = plan.get("job_identity") or {}
+    allowed = set((plan.get("opening_contract") or {}).get("allowed_job_identity_fields") or identity)
+    role = str(identity.get("role_title") or "").strip() if "role_title" in allowed else ""
+    organisation = ""
+    if {"department_full_name", "hiring_organisation"} & allowed:
+        organisation = str(identity.get("organisation_display_name") or identity.get("department_full_name")
+                           or identity.get("hiring_organisation") or "").strip()
+    if not role and not organisation:
+        return content
+    opening = _opening_paragraph(content)
+    normalised = _identity_text(opening)
+    if (not role or _identity_text(role) in normalised) and (not organisation or _identity_text(organisation) in normalised):
+        return content
+    if role and organisation:
+        sentence = f"Please consider my application for the {role} position at {organisation}."
+    elif role:
+        sentence = f"Please consider my application for the {role} position."
+    else:
+        sentence = f"Please consider my application at {organisation}."
+    return content.replace(opening, sentence + "\n" + opening, 1)
+
+
+def _has_matching_closed_range(sentence: str, candidates: list[dict[str, Any]]) -> bool:
+    ranges = re.findall(r"\bfrom\s+([A-Za-z]+\s+\d{4})\s+(?:to|[-–—])\s+([A-Za-z]+\s+\d{4})\b", sentence, re.I)
+    for start, end in ranges:
+        parsed = (_employment_end(start), _employment_end(end))
+        for item in candidates:
+            period = item.get("time_period") or {}
+            if parsed == (_employment_end(str(period.get("start") or "")), _employment_end(str(period.get("end") or ""))):
+                return True
+    return False
+
+
 def _present_predicate(sentence: str) -> bool:
     # ponytail: first-person verb-form heuristic, not a grammatical parser. Unusual
     # subjects/subordinate clauses can be missed or misclassified; use a parser if
@@ -130,6 +164,13 @@ def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_o
                        "blocks_release": False, "description": "The cover letter exceeds the 450-word product guideline.",
                        "location": "document_wide",
                        "recommended_action": "Delete or combine lower-priority detail; do not add content."})
+    opening = _opening_paragraph(body)
+    opening_names = {name for name in selected_employers if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", normalise(opening))}
+    if opening_names or re.search(r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4}\b", opening, re.I):
+        issues.append({"type": "opening_contains_role_detail", "severity": "advisory", "display_level": "advisory",
+                       "blocks_release": False, "description": "The opening paragraph contains employment-role detail.",
+                       "location": opening, "evidence": "",
+                       "recommended_action": "The opening paragraph contains role detail; consider moving it to the matching experience paragraph."})
     for sentence in re.split(r"(?<=[.!?])\s+|\n\s*\n", body):
         text = normalise(sentence)
         mentioned_names = {match.group() for match in pattern.finditer(text)} if pattern else set()
@@ -155,7 +196,8 @@ def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_o
         ends = [str((item.get("time_period") or {}).get("end") or "").strip() for item in candidates]
         ended = [end for end in ends if (parsed := _employment_end(end)) is not None and parsed < as_of]
         unestablished = explicit_current and (not ends or any(not re.fullmatch(r"(?i)present|current|ongoing|now", end) and _employment_end(end) is None for end in ends))
-        if (ended and (present or explicit_current)) or unestablished:
+        closed_range = _has_matching_closed_range(sentence, candidates)
+        if (ended and (present or explicit_current) and not closed_range) or unestablished:
             issues.append({"type": "contradiction", "description": "Present employment wording conflicts with an ended or unestablished employment period.",
                            "location": sentence, "evidence": json.dumps([item.get("time_period") for item in candidates]),
                            "recommended_action": "Use past tense or remove the unsupported current-employment claim."})
@@ -178,6 +220,14 @@ def cover_letter_contract_issues(content: str, ckb: list[dict], plan: dict, as_o
                 "location": "document_wide",
                 "recommended_action": "State the selected evidence as an applicant fact; repeating the advertised requirement alone does not count as coverage.",
             })
+    for criteria_id in plan.get("unassigned_priority_ids") or []:
+        issues.append({
+            "type": "requirement_omission", "severity": "advisory", "display_level": "advisory",
+            "blocks_release": False, "requirement_id": criteria_id,
+            "description": "A Cover Letter priority has no evidence-matched narrative slot.",
+            "location": "document_wide", "evidence": criteria_id,
+            "recommended_action": "Leave the priority unassigned unless supported applicant evidence is added.",
+        })
     allowed_claim = str((plan.get("opening_contract") or {}).get("allowed_experience_claim") or "").strip()
     opening = _opening_paragraph(body)
     year_claims = re.findall(rf"(?i)\b{_YEAR_WORD}\+?\s+years?\b[^.!?\n]{{0,80}}", opening)
@@ -429,15 +479,14 @@ def build_cover_letter_plan(
     ]
     evidence_slots = slots[1:5]
     used_slots: set[str] = set()
+    unassigned_priority_ids = []
     for priority in priorities[:3]:
         slot = next((item for item in evidence_slots
                      if item["section"] not in used_slots
                      and set(item["selected_evidence_ids"]) & set(priority["candidate_evidence_ids"])), None)
         if slot is None:
-            slot = next((item for item in evidence_slots if item["section"] not in used_slots), evidence_slots[0])
-            replacement = next((value for value in priority["candidate_evidence_ids"] if value in selected_ids), None)
-            if replacement:
-                slot["selected_evidence_ids"] = [replacement]
+            unassigned_priority_ids.append(priority["criteria_id"])
+            continue
         slot.setdefault("assigned_priority_ids", []).append(priority["criteria_id"])
         used_slots.add(slot["section"])
     priorities_by_id = {item["criteria_id"]: item for item in priorities}
@@ -459,4 +508,5 @@ def build_cover_letter_plan(
         "declared_intent": intent,
         "opening_contract": opening_contract,
         "narrative_plan": slots,
+        "unassigned_priority_ids": unassigned_priority_ids,
     }

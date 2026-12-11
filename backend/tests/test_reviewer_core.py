@@ -6,12 +6,43 @@ from app.reviewer_core import (
     findings_block_release,
     normalise_document_review,
     normalise_finding,
+    normalise_saved_review,
     reconcile_review_grounding,
     review_output_is_complete,
 )
 
 
 class SharedReviewerCoreTests(unittest.TestCase):
+    def test_quality_omissions_are_nonblocking_but_factual_findings_still_block(self):
+        nonblocking = ("generation_under_utilized", "requirement_omission", "omitted_evidence_used",
+                       "summary_target_role_missing", "summary_experience_claim_missing")
+        for issue_type in nonblocking:
+            with self.subTest(issue_type=issue_type):
+                review = normalise_document_review({"status": "fail", "issues": [{
+                    "type": issue_type, "severity": "critical", "blocks_release": True,
+                    "description": "A fictional quality requirement is incomplete.",
+                    "recommended_action": "Review the fictional draft.",
+                }]}, "synthetic")
+                self.assertEqual(review["status"], "pass")
+                self.assertFalse(review["results"][0]["issues"][0]["blocks_release"])
+        for issue_type in ("unsupported_claim", "unsupported_inference", "contradiction", "unmatched_evidence_used"):
+            with self.subTest(issue_type=issue_type):
+                review = normalise_document_review({"status": "fail", "issues": [{
+                    "type": issue_type, "description": "The fictional draft contains an unsupported fact.",
+                    "recommended_action": "Remove it.",
+                }]}, "synthetic")
+                self.assertEqual(review["status"], "fail")
+                self.assertTrue(review["results"][0]["issues"][0]["blocks_release"])
+
+        saved = normalise_saved_review({
+            "status": "fail", "generation_status": "needs_review",
+            "results": [{"criteria_id": "synthetic", "status": "fail", "issues": [{
+                "type": "requirement_omission", "description": "A fictional priority is omitted.",
+                "recommended_action": "Add it if useful.", "blocks_release": True,
+            }]}],
+        })
+        self.assertEqual((saved["status"], saved["generation_status"]), ("pass", "clean"))
+
     def test_material_grounding_issues_have_deterministic_severity_and_block(self):
         finding = normalise_finding({
             "type": "fabricated_figure",
