@@ -7,12 +7,13 @@ from app.cover_letter_plan import (
     build_cover_letter_plan,
     cover_letter_contract_issues,
     cover_letter_evidence_pack,
+    ensure_cover_letter_opening,
 )
 from app.evidence_allocation import build_evidence_allocation
 from app.ai import classify_resume_review_errors, reconcile_cover_letter_plan_findings, reconcile_resume_structure_findings
 from app.delivery_checks import aggregate_experience
 from app.reviewer_core import normalise_document_review
-from app.resume_plan import _apply_bullet_budget, build_resume_curation_plan, evaluate_resume_quality, validate_resume_content
+from app.resume_plan import _apply_bullet_budget, build_resume_curation_plan, ensure_resume_summary_contract, evaluate_resume_quality, validate_resume_content
 
 
 def evidence(evidence_id, role, text, *, end="Dec 2025", organisation=None):
@@ -221,6 +222,15 @@ class BulletBudgetTests(unittest.TestCase):
 
 
 class SummaryContractTests(unittest.TestCase):
+    def test_summary_contract_sentence_is_inserted_once_without_rewriting_model_text(self):
+        plan = {"summary_contract": {"target_role": "Fictional Project Officer",
+                                      "allowed_experience_claim": "11+ years of total employment experience"}}
+        original = "## Professional Summary\nExperienced in fictional coordination.\n## Work Experience\n- Kept unchanged."
+        fixed = ensure_resume_summary_contract(original, plan)
+        self.assertIn("Targeting Fictional Project Officer roles with 11+ years of total employment experience.\nExperienced", fixed)
+        self.assertEqual(ensure_resume_summary_contract(fixed, plan), fixed)
+        self.assertEqual(ensure_resume_summary_contract(original, {"summary_contract": {}}), original)
+
     def test_summary_contract_checks_first_sentence_length_and_bullet_copying(self):
         plan = {"summary_contract": {"target_role": "Fictional Project Officer",
                                       "allowed_experience_claim": "11+ years of total employment experience"},
@@ -254,7 +264,8 @@ class SummaryContractTests(unittest.TestCase):
         self.assertEqual([item["type"] for item in findings], [
             "omitted_evidence_used", "work_experience_bullet_limit_exceeded", "role_bullet_limit_exceeded",
         ])
-        self.assertTrue(all(item["blocks_release"] for item in findings))
+        self.assertFalse(findings[0]["blocks_release"])
+        self.assertTrue(all(item["blocks_release"] for item in findings[1:]))
 
     def test_summary_contract_uses_verified_identity_exact_aggregate_and_supported_anchors(self):
         ckb = [evidence("ADMIN", "Executive Support Officer", "Coordinated project records and stakeholder reports, maintained action registers, prepared meeting papers, and followed up agreed actions with internal teams.", organisation="Department of Fictional Projects")]
@@ -308,6 +319,47 @@ class SummaryContractTests(unittest.TestCase):
 
 
 class CoverLetterNarrativeTests(unittest.TestCase):
+    def test_opening_identity_is_inserted_without_rewriting_role_detail(self):
+        plan = {"job_identity": {"role_title": "Fictional Officer", "organisation_display_name": "Fictional Agency"},
+                "opening_contract": {"allowed_job_identity_fields": ["role_title", "hiring_organisation"]}}
+        original = ("Dear Hiring Manager\n\nI bring 11+ years of total employment experience, including support at "
+                    "Example Corp from November 2017 to January 2019.\n\nI coordinated fictional records.")
+        fixed = ensure_cover_letter_opening(original, plan)
+        self.assertIn("Please consider my application for the Fictional Officer position at Fictional Agency.\nI bring", fixed)
+        self.assertIn(original.split("\n\n", 1)[1], fixed)
+        self.assertEqual(ensure_cover_letter_opening(fixed, plan), fixed)
+
+    def test_closed_date_range_is_not_current_employment_but_current_phrases_still_block(self):
+        ckb = [evidence("PAST", "Executive Support", "Supported fictional leaders.", end="Jan 2019", organisation="Example Corp")]
+        ckb[0]["time_period"]["start"] = "Nov 2017"
+        plan = {"selected_evidence": [{"evidence_id": "PAST"}], "priorities": [], "job_identity": {}}
+        closed = ("I bring 11+ years of total employment experience, including executive support at "
+                  "Example Corp from November 2017 to January 2019.")
+        self.assertNotIn("contradiction", {item["type"] for item in cover_letter_contract_issues(closed, ckb, plan, date(2026, 12, 11))})
+        for sentence in ("I currently work at Example Corp.", "I am working at Example Corp.", "My current role at Example Corp involves support."):
+            self.assertIn("contradiction", {item["type"] for item in cover_letter_contract_issues(sentence, ckb, plan, date(2026, 12, 11))})
+        self.assertIn("contradiction", {item["type"] for item in cover_letter_contract_issues("I currently work at Example Corp from November 2017.", ckb, plan, date(2026, 12, 11))})
+        self.assertIn("contradiction", {item["type"] for item in cover_letter_contract_issues("I work at Example Corp from November 2017 to February 2019.", ckb, plan, date(2026, 12, 11))})
+
+    def test_opening_role_detail_is_advisory_and_preserved(self):
+        ckb = [evidence("PAST", "Support Officer", "Supported fictional records.", end="Jan 2019", organisation="Example Corp")]
+        plan = {"selected_evidence": [{"evidence_id": "PAST"}], "priorities": [], "job_identity": {}}
+        content = "I supported Example Corp from November 2017 to January 2019.\n\nI coordinated records."
+        issue = next(item for item in cover_letter_contract_issues(content, ckb, plan, date(2026, 12, 11)) if item["type"] == "opening_contains_role_detail")
+        self.assertFalse(issue["blocks_release"])
+        self.assertEqual(issue["recommended_action"], "The opening paragraph contains role detail; consider moving it to the matching experience paragraph.")
+
+    def test_unmatched_priority_is_recorded_without_forcing_an_unrelated_slot(self):
+        model = {"job_identity": {"role_title": "Officer"}, "criteria": [{"criteria_id": "C1", "criteria_text": "Prepare fictional correspondence", "criteria_type": "essential"}]}
+        ckb = [evidence("E1", "Officer", "Coordinated internal meetings and actions.")]
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": [], "match_type": "insufficient", "coverage": "weak"}]}
+        plan = build_cover_letter_plan(model, matches, ckb)
+        self.assertEqual(plan["unassigned_priority_ids"], ["C1"])
+        self.assertFalse(any(slot.get("assigned_priority_ids") for slot in plan["narrative_plan"]))
+        issue = next(item for item in cover_letter_contract_issues("I coordinated internal meetings.", ckb, plan)
+                     if item.get("requirement_id") == "C1")
+        self.assertFalse(issue["blocks_release"])
+
     def test_cover_letter_length_and_requirement_recap_are_advisory(self):
         plan = {"priorities": [{"criteria_id": "C1", "requirement": "Maintain fictional records accurately",
                                   "match_type": "direct", "coverage": "strong", "selected_evidence_ids": []}],

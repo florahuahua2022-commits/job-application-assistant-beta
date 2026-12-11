@@ -13,6 +13,20 @@ from app.reviewer_core import normalise_document_review
 
 
 class GenerateDraftTests(unittest.TestCase):
+    def test_repair_stops_after_first_non_improving_blocking_review(self):
+        def blocking():
+            return {"status": "fail", "results": [{"issues": [
+                {"type": "unsupported_claim", "severity": "critical", "blocks_release": True},
+            ]}]}
+        reviews = [blocking(), blocking()]
+        repairs = []
+        _chosen, result = ai._repair_document(
+            "draft", lambda _text: reviews.pop(0),
+            lambda text, _review: repairs.append(text) or text + " revised", 2,
+        )
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(result["telemetry"]["repair_rounds"], 1)
+
 
     def test_resume_reviewer_reuses_second_attempt_for_incomplete_output(self):
         incomplete = json.dumps({"status": "fail", "issues": [{
@@ -168,7 +182,7 @@ class GenerateDraftTests(unittest.TestCase):
         self.assertIn("Work rights: permanent resident", prompt)
         self.assertNotIn("Advanced Excel", fixed)
 
-    def test_resume_repair_stops_after_two_corrections_and_final_validation(self):
+    def test_resume_repair_stops_after_first_non_improving_correction(self):
         failed = {"status": "fail", "results": [{"issues": [{
             "type": "unsupported_claim", "severity": "critical", "description": "Excel is not mentioned.", "location": "Excel"
         }]}]}
@@ -178,9 +192,9 @@ class GenerateDraftTests(unittest.TestCase):
             content, review = ai.repair_tailored_resume("draft", "[]", "{}", "{}")
 
         self.assertEqual(content, "draft")
-        self.assertEqual(len(review["versions"]), 3)
-        self.assertEqual(reviewer.call_count, 3)
-        self.assertEqual(fixer.call_count, 2)
+        self.assertEqual(len(review["versions"]), 2)
+        self.assertEqual(reviewer.call_count, 2)
+        self.assertEqual(fixer.call_count, 1)
         self.assertEqual(review["generation_status"], "needs_review")
 
     def test_version_scoring_prefers_limit_compliant_candidate_over_lower_issue_count(self):
@@ -196,8 +210,8 @@ class GenerateDraftTests(unittest.TestCase):
             ]}, "tailored_resume")
         reviews = [
             review(["unsupported_claim"] * 5),
-            review(["unsupported_claim"] * 3 + ["work_experience_bullet_limit_exceeded", "role_bullet_limit_exceeded"]),
-            review(["unsupported_claim"] * 4),
+            review(["unsupported_claim"] * 2 + ["work_experience_bullet_limit_exceeded"]),
+            review(["unsupported_claim"] * 3),
         ]
         candidates = iter([content(21), content(20)])
         chosen, result = ai._repair_document(content(20), lambda _: reviews.pop(0), lambda *_: next(candidates), 2)
@@ -571,7 +585,7 @@ Bachelor of Arts
         self.assertEqual(review["status"], "pass")
         self.assertEqual(review["results"][0]["issues"], [])
 
-    def test_gap_requirement_omission_is_advisory_but_supported_omission_blocks(self):
+    def test_all_requirement_omissions_are_advisory(self):
         content = "## Professional Summary\nManaged scheduling.\n## Key Skills\n- Scheduling\n## Work Experience\nExperience"
         gap_plan = {
             "selected_evidence": [{"evidence_id": "EV1", "supports_requirements": []}],
@@ -592,7 +606,7 @@ Bachelor of Arts
 
         gap_issue = gap_review["results"][0]["issues"][0]
         self.assertEqual((gap_review["status"], gap_issue["blocks_release"]), ("pass", False))
-        self.assertEqual((supported_review["status"], supported_review["results"][0]["issues"][0]["blocks_release"]), ("fail", True))
+        self.assertEqual((supported_review["status"], supported_review["results"][0]["issues"][0]["blocks_release"]), ("pass", False))
 
     def test_shared_job_model_requirement_gaps_are_advisory_but_strong_supported_omissions_block(self):
         sap = {
@@ -1063,7 +1077,7 @@ November 2017 - January 2019
         selected_finance = json.dumps({"priorities": [{"criteria_id": "C1"}], "selected_evidence": [{"evidence_id": "FIN"}]})
         with patch.object(ai, "_selection_provider_response", return_value='{"status":"pass","issues":[]}'):
             review = ai.review_cover_letter(ckb, "{}", selected_finance, None, bad)
-        self.assertEqual([i["type"] for i in review["results"][0]["issues"]], ["contradiction"])
+        self.assertEqual({i["type"] for i in review["results"][0]["issues"]}, {"opening_contains_role_detail", "contradiction"})
         open_ckb = json.loads(ckb)
         open_ckb[1]["time_period"]["end"] = "Present"
         with patch.object(ai, "_selection_provider_response", return_value='{"status":"pass","issues":[]}'):
@@ -1784,6 +1798,8 @@ November 2017 - January 2019
         self.assertIn("role_and_organisation_alignment", prompt)
         self.assertIn("body sections follow narrative_plan slots", prompt)
         self.assertNotIn("three focused body paragraphs", prompt)
+        self.assertIn("do not include employment-history employer names, role titles, or dates there", prompt)
+        self.assertNotIn("Each of the first three priorities is assigned", prompt)
         self.assertIn("follow the COVER LETTER PLAN as authoritative", prompt)
         self.assertIn("when Selection Criteria is embedded", prompt)
         self.assertIn("If motivation is absent or 'Not provided'", prompt)

@@ -39,7 +39,7 @@ class CoverLetterPlanTests(unittest.TestCase):
             for plan, expected in (({}, {"contradiction", "unmatched_evidence_used"}), (selected, {"contradiction"})):
                 with self.subTest(text=text, selected=bool(plan)):
                     issues = cover_letter_contract_issues(text, ckb, plan, date(2026, 9, 4))
-                    self.assertEqual({i["type"] for i in issues}, expected)
+                    self.assertEqual({i["type"] for i in issues if i["type"] != "opening_contains_role_detail"}, expected)
         for text in [
             "At Department of Communities, I supported financial operations.",
             "At Department of Communities, I led reporting and wrote summaries.",
@@ -49,7 +49,7 @@ class CoverLetterPlanTests(unittest.TestCase):
             "At Department of Communities, I worked on reports. I manage a different team now.",
         ]:
             with self.subTest(past=text):
-                self.assertEqual(cover_letter_contract_issues(text, ckb, selected, date(2026, 9, 4)), [])
+                self.assertFalse(any(i["type"] != "opening_contains_role_detail" for i in cover_letter_contract_issues(text, ckb, selected, date(2026, 9, 4))))
         text = probes[0]
         for end, as_of, conflict in [
             ("Present", date(2026, 9, 4), False), ("ongoing", date(2026, 9, 4), False),
@@ -61,7 +61,7 @@ class CoverLetterPlanTests(unittest.TestCase):
         ]:
             ckb[0]["time_period"]["end"] = end
             with self.subTest(end=end, as_of=as_of):
-                self.assertEqual(bool(cover_letter_contract_issues(text, ckb, selected, as_of)), conflict)
+                self.assertEqual(any(i["type"] != "opening_contains_role_detail" for i in cover_letter_contract_issues(text, ckb, selected, as_of)), conflict)
 
     def test_employer_whitelist_uses_body_and_longest_whole_name(self):
         ckb = [{"evidence_id": name, "organization": name} for name in ("ABC", "ABC Services", "Art")]
@@ -69,10 +69,10 @@ class CoverLetterPlanTests(unittest.TestCase):
         for text in ["ABC Services is mentioned in passing.", "I enjoy participating in events.",
                      "ABC\nDear Hiring Manager,\nABC Services is mentioned.\nYours faithfully,\nArt"]:
             with self.subTest(text=text):
-                self.assertEqual(cover_letter_contract_issues(text, ckb, plan), [])
+                self.assertFalse(any(i["type"] != "opening_contains_role_detail" for i in cover_letter_contract_issues(text, ckb, plan)))
         for text in ["ABC is mentioned in passing.", "An aside about ABC: reporting matters.", "ART provides services."]:
             with self.subTest(text=text):
-                self.assertEqual([i["type"] for i in cover_letter_contract_issues(text, ckb, plan)], ["unmatched_evidence_used"])
+                self.assertEqual([i["type"] for i in cover_letter_contract_issues(text, ckb, plan) if i["type"] != "opening_contains_role_detail"], ["unmatched_evidence_used"])
 
     def test_no_selection_criteria_context_still_selects_grounded_differentiator(self):
         resume = {"selected_evidence": [{"evidence_id": "EV1", "curation_action": "feature", "evidence_framing": "direct"}]}

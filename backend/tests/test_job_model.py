@@ -4,6 +4,19 @@ from app.job_model import build_job_model, parse_word_limits, validate_job_model
 
 
 class SharedJobModelTests(unittest.TestCase):
+    def test_private_use_bullets_split_single_line_identity_without_capturing_duty_as_relationship(self):
+        text = ("Fictional Role\n**Department of Fictional Parks**\nFixed Term - Full Time "
+                "\uf0b7Branch:Directorate \uf0b7Division:Example Division \uf0b7Position number:EX1234567 "
+                "\uf0b7Location:Exampletown, Example State \uf0b7Provides a key liaison role across the department "
+                "on behalf of the Executive Director.")
+        model = build_job_model(text, "", "Fictional Role", "Department of Fictional Parks")
+        identity = model["job_identity"]
+        self.assertEqual(identity["position_number"], "EX1234567")
+        self.assertEqual(identity["location"], "Exampletown, Example State")
+        self.assertEqual(identity["division"], "Example Division")
+        self.assertEqual(identity["branch"], "Directorate")
+        self.assertEqual(identity["department_full_name"], "Department of Fictional Parks")
+        self.assertEqual(identity["recruitment_relationship"], "")
     REALISTIC_HEADER = """**Fictional Role Title**
 
 - **Region:**Example Region

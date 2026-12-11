@@ -28,6 +28,7 @@ def _identity_source(text: str, match: re.Match, value: str) -> dict[str, Any]:
 
 
 def job_identity(text: str, company: str, position_title: str = "") -> dict[str, Any]:
+    text = re.sub(r"[\uf000-\uf8ff•▪◦‣]+", "\n", text)
     candidates = []
     for match in re.finditer(r"(?im)^\s*(advertiser|recruiter|agency|employer|hiring organi[sz]ation|company)\s*:\s*([^\n]+)", text):
         candidates.append({"name": match[2].strip(), "kind": match[1].lower(), "source_text": match[0].strip(),
@@ -38,7 +39,11 @@ def job_identity(text: str, company: str, position_title: str = "") -> dict[str,
         candidates.append({"name": company.strip(), "kind": "company", "source_text": occurrence[0] if occurrence else company.strip(),
                            "source_start": occurrence.start() if occurrence else None, "source_end": occurrence.end() if occurrence else None,
                            "confidence": "high" if occurrence else "unconfirmed", "selection_reason": "Saved organisation field; confirm against the advertisement."})
-    relationship = re.search(r"(?im)^.*\b(?:on behalf of|our clients?|representing)\b[^\n]*", text)
+    relationship = re.search(
+        r"(?im)^\s*(?:(?:advertiser|recruiter|recruitment agency|agency)\s*:\s*[^\n]*\b(?:on behalf of|representing)\b|"
+        r"[^\n]+?\s+is\s+recruiting\s+on\s+behalf\s+of\b)[^\n]*",
+        text,
+    )
     reliable = [c for c in candidates if c["confidence"] == "high"
                 and not re.fullmatch(r"(?i)wa\s+gov", c["name"])
                 and c["name"].strip().casefold() not in ANONYMOUS_ORGANISATION_VALUES]

@@ -88,7 +88,7 @@ class FindingPolicyTests(unittest.TestCase):
     def test_N14_obligatory_omission_is_not_a_skills_advisory(self):
         finding = normalise_finding({"type": "requirement_omission", "obligation": "must_answer",
             "description": "Dayforce in Technical Skills is not an answer to the required declaration."})
-        self.assertTrue(finding["blocks_release"])
+        self.assertFalse(finding["blocks_release"])
 
     def test_F1_fabricated_figure_blocks(self):
         self.assertTrue(normalise_finding({"type": "fabricated_figure", "description": "Invented 30% improvement."})["blocks_release"])

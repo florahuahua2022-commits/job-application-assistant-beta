@@ -26,7 +26,7 @@ from .auth import get_current_user, require_admin_user
 from .backup import create_backup, list_backups, read_backup, restore_backup
 from .ckb import build_career_knowledge_base, career_knowledge_base_is_current, split_time_period, validate_career_knowledge_base
 from .config import settings
-from .cover_letter_plan import build_cover_letter_plan, permitted_cover_letter_evidence_ids
+from .cover_letter_plan import build_cover_letter_plan, ensure_cover_letter_opening, permitted_cover_letter_evidence_ids
 from .evidence_allocation import apply_selection_allocation, build_evidence_allocation
 from .evidence_matcher import match_cache_is_current, normalise_match_result
 from .database import create_db_and_tables, get_session
@@ -42,7 +42,7 @@ from .quality import find_writing_quality_issues, repair_sentence_spacing
 from .reviewer_core import normalise_saved_review
 from copy import copy
 from .pack_quality import build_pack_review_payload, document_evidence_issues, persist_selection_contract, required_generated_documents, selection_criteria_context_required, standalone_selection_criteria_required
-from .resume_plan import build_resume_curation_plan, deduplicate_resume_skills, evaluate_resume_quality, repair_missing_timeline, selected_resume_evidence_ids, validate_resume_content
+from .resume_plan import build_resume_curation_plan, deduplicate_resume_skills, ensure_resume_summary_contract, evaluate_resume_quality, repair_missing_timeline, selected_resume_evidence_ids, validate_resume_content
 from .release_state import ats_is_current, details_fingerprint, document_is_current, fingerprint, generation_inputs_fingerprint, load_release_state, pack_fingerprint, pack_review_is_current
 from .selection_logic import actual_word_count, build_selection_plan, criteria_requiring_confirmation
 from .source_acquisition import acquire_sources, process_uploaded_document
@@ -3490,8 +3490,10 @@ def generate_document(
             content = enforce_profile_contact(content, profile, payload.document_type)
         if payload.document_type == "tailored_resume":
             content = polish_availability(auto_polish_tailored_resume(content, include_references=bool(re.search(r"(?i)\b(?:references|referees)\b", application.job_description + " " + (profile.preferences_notes or "" if profile else "")))), "not_specified")
+            content = ensure_resume_summary_contract(content, resume_plan or {})
         if payload.document_type == "cover_letter":
             content = auto_polish_cover_letter(content, profile, application.job_description, application.company)
+            content = ensure_cover_letter_opening(content, cover_letter_plan or {})
     except EvidenceMatchDiagnosticError as error:
         status_code, detail = evidence_error_detail(error, error.run_id or str(uuid4()))
         raise HTTPException(status_code, detail=detail)
@@ -3600,6 +3602,7 @@ def generate_document(
             )
             if profile:
                 content = enforce_profile_contact(content, profile, "tailored_resume")
+            content = ensure_resume_summary_contract(content, resume_plan or {})
             repaired_validation = validate_resume_content(content, resume_plan or {}, metadata["used_experiences"])
             if not repaired_validation["valid"]:
                 resume_review = reconcile_resume_structure_findings(
@@ -3620,6 +3623,7 @@ def generate_document(
                 json.dumps(cover_letter_plan or {}, ensure_ascii=False), profile_text,
             )
             content = auto_polish_cover_letter(content, profile, application.job_description, application.company)
+            content = ensure_cover_letter_opening(content, cover_letter_plan or {})
         except ValueError as error:
             raise HTTPException(400, str(error))
         except AIServiceError as error:

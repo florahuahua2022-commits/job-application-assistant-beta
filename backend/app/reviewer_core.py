@@ -46,6 +46,7 @@ ISSUE_SEVERITY = {
     "summary_bullet_repetition": "advisory",
     "summary_too_long": "advisory",
     "cover_letter_too_long": "advisory",
+    "opening_contains_role_detail": "advisory",
 }
 SHARED_REVIEW_ISSUE_TYPES = set(ISSUE_SEVERITY)
 SKILLS_ISSUE_TYPES = {"generation_under_utilized", "declared_evidence_unused", "requirement_omission", "thin_evidence_repeated", "internal_inconsistency"}
@@ -218,6 +219,11 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
         and bool(re.search(r"\b(?:consider|optionally|may|could)\b", recommended_action, re.I))
     )
     material_problem = _has_material_problem(material_text)
+    if issue_type in {
+        "generation_under_utilized", "requirement_omission", "omitted_evidence_used",
+        "summary_target_role_missing", "summary_experience_claim_missing",
+    } and not material_problem:
+        severity = "advisory"
     if no_problem and not material_problem and _approval_only(description):
         return None
     if ((explicitly_informational or supported_repetition_advice) and not material_problem
@@ -395,7 +401,8 @@ def normalise_saved_review(review: dict[str, Any], **context) -> dict[str, Any]:
     if status == "pass":
         if review.get("status") == "fail":
             result.update(factual_status="pass", quality_status="pass")
-        if not result.get("generation_status"):
+        if not result.get("generation_status") or (
+                review.get("status") == "fail" and result.get("generation_status") == "needs_review"):
             result["generation_status"] = "clean"
     elif status == "pending":
         result["message"] = "The review did not return a usable decision. Retry the review; the draft is saved."

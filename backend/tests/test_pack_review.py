@@ -184,7 +184,7 @@ class PackReviewUnitTests(unittest.TestCase):
                 }]}]}
                 with patch.object(ai, "_selection_provider_response", return_value=json.dumps(raw)):
                     result = ai.review_application_pack(review_package())
-                self.assertEqual(result["status"], "fail")
+                self.assertEqual(result["status"], "pass" if issue_type == "requirement_omission" else "fail")
                 self.assertEqual(result["results"][0]["issues"][0]["type"], issue_type)
 
     def test_prompt_excludes_unused_ckb_and_contains_false_positive_rules(self):

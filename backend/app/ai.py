@@ -1788,14 +1788,23 @@ def _repair_document(content, review_content, repair_content, max_rounds):
     versions = []
     best = None
     length_repairs = 0
+    previous_score = None
     for round_number in range(min(max(max_rounds, 0), 2) + 1):
         review = review_content(content)
         findings = [issue for result in review.get("results") or [] for issue in result.get("issues") or []
                     if issue.get("blocks_release", issue.get("severity") != "advisory") and issue.get("type") != "style_only"]
-        score = (review.get("status") != "pass", sum(item.get("severity") == "critical" for item in findings), len(findings))
+        critical = sum(item.get("severity") == "critical" for item in findings)
+        major = sum(item.get("severity") == "major" for item in findings)
+        limit_findings = sum(item.get("type") in {
+            "resume_too_long", "work_experience_bullet_limit_exceeded", "role_bullet_limit_exceeded",
+        } for item in findings)
+        score = (review.get("status") != "pass", critical, major, limit_findings, len(findings))
+        blocking_score = (critical, major, len(findings))
         versions.append({"round": round_number, "content": content, "review": dict(review)})
         if best is None or score < best[0]:
             best = (score, content, dict(review), round_number)
+        if previous_score is not None and blocking_score >= previous_score:
+            break
         if review.get("status") == "pass" or not findings or round_number == min(max(max_rounds, 0), 2):
             break
         length_only = bool(findings) and all(item.get("type") in {
@@ -1813,6 +1822,7 @@ def _repair_document(content, review_content, repair_content, max_rounds):
             if after_words > before_words or after_bullets > before_bullets:
                 break
         content = candidate
+        previous_score = blocking_score
     _, chosen, result, chosen_round = best
     result["versions"] = versions
     result["selected_round"] = chosen_round
@@ -1983,6 +1993,13 @@ def generate_draft(
         task += " Render plan.timeline.groups as grouped plain lines under Additional Experience, preserving each constituent role, employer and exact period. plan.timeline_evidence_ids are authorised solely for those identity/date lines and are not omitted evidence. Never expand timeline_only or hidden roles for word count. Preserve distinct actions, tools, scope and responsibility boundaries; do not fill unused bullet capacity. Preserve every role whose include_role_header is true, including a visible role header when max_bullets is zero; an omit role with include_role_header false may be absent. Honour plan.target_words and plan.maximum_words for the complete CV; compress repeated or lower-priority detail before exceeding the ceiling. Write the Professional Summary as a concise positioning paragraph of no more than 70 words. Its first sentence must contain summary_contract.target_role, the exact allowed_experience_claim when present, and the supplied evidence anchors; tenure may describe only total employment experience or administration and project support experience, never a specific title. Use exactly the 1–3 evidence anchors supplied by summary_contract, without inventing or padding anchors, then connect only supported shared themes in one short synthesis; do not give each selected role its own summary sentence. Do not take the union of different roles' actions and restate it as a combined capability. A shared theme is allowed only when the same theme is explicitly supported by every cited source. Do not copy a Work Experience bullet into the Summary. Do not name a setting in the Summary unless selected evidence explicitly supports it. Attach each action phrase to its own employer; multiple employers may share a sentence only when every phrase has a clear, evidence-supported employer. Do not replace supported wording with a broader workflow descriptor such as busy, fast-paced or multi-tasking. Express capabilities at their specific supported scope: bounded supplier coordination or supported contractor/supplier/stakeholder coordination must not become an unqualified background capability. Do not call an experience recent when a later-dated role appears in Work Experience; either name the dated role neutrally or omit the recency qualifier. Write Key Skills as short capability labels, normally 2-7 words each. Every material term in a Key Skills label must occur in one selected CKB source, allowing only ordinary grammatical variants; do not combine partial support from different evidence records or import JD wording. Do not copy complete source actions, quantities or sentences into Key Skills, and do not repeat Work Experience bullets there. Remove a Key Skills label when the same fact already appears in the Summary or Work Experience. Keep every source skill group together in one section only: systems and tools belong in Technical Skills, while Key Skills contains non-tool capabilities and must not repeat or split the same CKB skill record. When selected evidence has evidence_thin true, use its supported fact in at most one CV section rather than repeating it to create apparent breadth. When evidence_framing is adjacent, explicitly label the relationship as transferable and never present it as direct experience of the advertised duty."
     if document_type == "cover_letter":
         task += " Follow narrative_plan in order and obey each slot's sentence_budget, required status, selected_evidence_ids and allowed_job_identity_fields; do not move earlier_experience ahead of recent_public_sector_experience. When the most recent role or recent public-sector slot has at least two retained facts, give it at least two factual sentences. Never add a paragraph that summarises or restates what the advertised role requires. The opening may use only the exact opening_contract tenure wording; tenure may describe total employment or administration and project support experience, never a specific title. Each of the first three priorities is assigned to a concrete slot: answer it with an applicant fact rather than repeating the advertisement. End evidence paragraphs with what the applicant did and any supported result, not a restatement of the requirement. Evidence allocation is guidance, not evidence. Prefer a distinct comparable differentiator when available. Selected and labelled candidate records are factual sources; candidate evidence may be used only for its declared narrative slot or to replace a failed selected source. Evidence with bridge purpose remains transferable, never direct. Do not convert analogous evidence into direct experience with JD duties, access-rights administration or named JD systems. A relevance sentence may state only the supported transferable action and must not borrow JD nouns as applicant capability. Advertised duties used in a relevance comparison must come from a specific Shared Job Model criterion or Cover Letter Plan priority. The raw Job Description is context, not permission to add a duty absent from the Shared Job Model. Do not call any experience the closest, nearest or best match unless the Cover Letter Plan explicitly records that comparison. Never attach a JD-only duty such as data entry to the applicant's work unless selected CKB source_text independently supports that duty. Do not end evidence paragraphs with stock relevance-signposting sentences; let the concrete supported facts carry the connection. The closing invitation must not name or recap any role, employer, project or capability; invite further discussion without repeating the body. Do not add a causal explanation, motivation or role requirement absent from source_text; maintaining records does not prove that accuracy or timeliness was a stated requirement. Do not infer that listed activities happened concurrently, were competing priorities or required a particular work method unless source_text says so. Avoid generic recap paragraphs that merely repeat earlier claims."
+        task = task.replace(
+            "The opening may use only the exact opening_contract tenure wording;",
+            "The opening may contain only the verified advertised role title, hiring organisation, and exact opening_contract tenure wording; do not include employment-history employer names, role titles, or dates there.",
+        ).replace(
+            "Each of the first three priorities is assigned to a concrete slot:",
+            "Each priority assigned to a concrete slot must be handled there:",
+        )
         identity = json.loads(structured_job_model or "{}").get("job_identity")
         if identity is not None:
             company = identity.get("organisation_display_name") or "Hiring organisation"

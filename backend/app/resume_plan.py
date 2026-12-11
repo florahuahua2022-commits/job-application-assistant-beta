@@ -335,6 +335,23 @@ def _terms_supported_by_one_source(value: str, groups: list[dict[str, Any]]) -> 
     return bool(terms) and any(terms <= _term_roots(str(group.get("source_detail") or "")) for group in groups)
 
 
+def ensure_resume_summary_contract(content: str, plan: dict[str, Any]) -> str:
+    contract = plan.get("summary_contract") or {}
+    role = str(contract.get("target_role") or "").strip()
+    if not role:
+        return content
+    claim = str(contract.get("allowed_experience_claim") or "").strip()
+    section = re.search(r"(?ims)(^##\s*Professional Summary\s*$\n)(.*?)(?=^##\s|\Z)", content)
+    if not section:
+        return content
+    first = re.split(r"(?<=[.!?])\s+|\n+", section[2].strip(), maxsplit=1)[0]
+    if _normalise_identity_text(role) in _normalise_identity_text(first) and (
+            not claim or _normalise_identity_text(claim) in _normalise_identity_text(first)):
+        return content
+    sentence = f"Targeting {role} roles" + (f" with {claim}." if claim else ".")
+    return content[:section.start(2)] + sentence + "\n" + content[section.start(2):]
+
+
 def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any]:
     """Apply cheap, objective quality checks after factual review."""
     issues = []
