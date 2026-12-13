@@ -661,8 +661,8 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
       }
       setJobFields((current) => ({
         ...current,
-        company: result.company || "",
-        position_title: result.position_title || "",
+        company: preservedOrganisation(current.company, result.company),
+        position_title: current.position_title || result.position_title || "",
         job_description: result.job_description,
         selection_criteria: parsedSelectionCriteria(result.selection_criteria),
         discovered_sources: [],
