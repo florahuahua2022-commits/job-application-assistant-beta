@@ -40,6 +40,7 @@ from .pack_credits import ManualTopupRequest, ManualTopupResponse, PackCreditAcc
 from .outcome_learning import build_outcome_signals, build_submission_snapshot, load_outcome, outcome_event, set_events, validate_outcome
 from .quality import find_writing_quality_issues, repair_sentence_spacing
 from .reviewer_core import normalise_saved_review
+from .resume_plan import KEY_SKILL_TRACEABILITY
 from copy import copy
 from .pack_quality import build_pack_review_payload, document_evidence_issues, persist_selection_contract, required_generated_documents, selection_criteria_context_required, standalone_selection_criteria_required
 from .resume_plan import build_resume_curation_plan, deduplicate_resume_skills, ensure_resume_summary_contract, evaluate_resume_quality, filter_unsupported_key_skill_labels, repair_missing_timeline, selected_resume_evidence_ids, validate_resume_content
@@ -440,6 +441,27 @@ def serialise_job_model(job_description: str, selection_criteria: str | None, po
     if errors:
         raise HTTPException(400, errors[0])
     return json.dumps(model, ensure_ascii=False)
+
+
+def remove_stale_skill_findings(review: dict, removed: list[str], content: str) -> dict:
+    section = re.search(r"(?ims)^##\s*Key Skills\s*$\n(.*?)(?=^##\s|\Z)", content)
+    present = {re.sub(r"^\s*[-*•]\s*", "", line).strip().casefold()
+               for line in (section[1].splitlines() if section else [])}
+    absent = {label.casefold() for label in removed} - present
+
+    def keep(issue):
+        return not (issue.get("type") == "unsupported_claim"
+                    and issue.get("description") == KEY_SKILL_TRACEABILITY
+                    and str(issue.get("location") or "").strip().casefold() in absent)
+
+    cleaned = {**review, "results": [
+        {**row, "issues": [item for item in row.get("issues") or [] if keep(item)]}
+        for row in review.get("results") or []
+    ]}
+    for key in ("remaining_issues", "quality_issues"):
+        if key in review:
+            cleaned[key] = [item for item in review[key] or [] if keep(item)]
+    return cleaned
 
 
 def add_resume_quality_status(review: dict, content: str, plan: dict) -> dict:
@@ -3659,6 +3681,7 @@ def generate_document(
         removed_key_skill_labels.extend(removed_labels)
         removed_key_skill_labels = list(dict.fromkeys(removed_key_skill_labels))
         if removed_key_skill_labels:
+            review_result = remove_stale_skill_findings(review_result, removed_key_skill_labels, content)
             review_result.setdefault("results", []).append({
                 "criteria_id": "resume_key_skills",
                 "status": "pass",

@@ -184,7 +184,7 @@ class BulletBudgetTests(unittest.TestCase):
         plan = build_resume_curation_plan({"job_identity": {"role_title": "Officer"}, "criteria": criteria}, matches, ckb)
         self.assertLessEqual(sum(role["max_bullets"] for role in plan["roles"]), 20)
 
-    def test_role_limit_and_omitted_evidence_are_blocking_and_use_safe_fix(self):
+    def test_only_role_limit_blocks_and_requires_compression_when_omitted_evidence_is_used(self):
         plan = {
             "required_sections": [], "work_experience_bullet_limit": 2,
             "roles": [{"source_section": "Work > Fictional Organisation > Officer", "role_marker": "Officer", "employer_marker": "Fictional Organisation", "include_role_header": True, "max_bullets": 1}],
@@ -198,9 +198,9 @@ class BulletBudgetTests(unittest.TestCase):
         review = reconcile_resume_structure_findings({"results": []}, plan, validation["issues"], content)
         fixes = {item["issue_type"]: item["fix_type"] for item in classify_resume_review_errors(review)}
         self.assertEqual(fixes["role_bullet_limit_exceeded"], "compress_or_delete")
-        self.assertEqual(fixes["omitted_evidence_used"], "remove")
+        self.assertNotIn("omitted_evidence_used", fixes)
 
-    def test_summary_authorised_omitted_evidence_is_allowed_but_other_omitted_evidence_blocks(self):
+    def test_summary_authorised_omitted_evidence_is_allowed_and_other_omissions_are_advisory(self):
         plan = {
             "required_sections": [], "roles": [],
             "selected_evidence": [{"evidence_id": value} for value in ("ANCHOR", "ENVIRONMENT", "OTHER")],
@@ -218,10 +218,25 @@ class BulletBudgetTests(unittest.TestCase):
         blocked = validate_resume_content("## Work Experience\n", plan, ["OTHER"])["issues"]
         self.assertNotIn("omitted_evidence_used", {item["code"] for item in allowed})
         finding = next(item for item in blocked if item["code"] == "omitted_evidence_used")
-        self.assertTrue(finding["blocks_release"])
+        self.assertFalse(finding["blocks_release"])
+        self.assertEqual(finding["severity"], "advisory")
 
 
 class SummaryContractTests(unittest.TestCase):
+    def test_summary_keeps_original_and_supplies_only_missing_contract_parts(self):
+        claim = "8+ years of total employment experience"
+        role = "Fictional Coordinator"
+        plan = {"summary_contract": {"target_role": role, "allowed_experience_claim": claim}}
+        for body in (f"I bring {claim}.", f"Targeting {role} roles. Coordinated events.",
+                     f"Targeting {role} roles. I bring {claim}."):
+            original = "## Professional Summary\n" + body
+            fixed = ensure_resume_summary_contract(original, plan)
+            self.assertIn(body, fixed)
+            self.assertEqual(fixed.count(claim), 1)
+            self.assertEqual(fixed.count(role), 1)
+            self.assertEqual(ensure_resume_summary_contract(fixed, plan), fixed)
+            self.assertFalse(evaluate_resume_quality(fixed, plan)["issues"])
+
     def test_summary_contract_sentence_is_inserted_once_without_rewriting_model_text(self):
         plan = {"summary_contract": {"target_role": "Fictional Project Officer",
                                       "allowed_experience_claim": "11+ years of total employment experience"}}

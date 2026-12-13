@@ -193,6 +193,22 @@ def _verbatim_source_id(issue: dict, content: str, ckb: list[dict], plan: dict) 
     return None
 
 
+def _supported_presentation_issue(text: str) -> bool:
+    supported = re.search(
+        r"\b(?:traceable to|supported by|is (?:technically )?supported|are supported|grounded in|accurate to|"
+        r"no fabrication|no invention|no factual (?:error|inaccuracy)|factually supported)\b", text, re.I,
+    )
+    quality = re.search(
+        r"\b(?:thin duplication|generic role[- ]scope|vague back[- ]reference|"
+        r"(?:vague|ambiguous|unclear) (?:pronoun|reference|antecedent)|"
+        r"(?:summary|opening|role label)[^.!?\n]{0,120}action[- ]led|"
+        r"(?:repeat\w*|duplicat\w*) (?:the )?(?:tenure|duration|years of experience)|"
+        r"(?:bullet|role description) (?:is |reads as )(?:too )?generic|generic (?:first )?bullet)\b", text, re.I,
+    )
+    return bool(supported and quality and not _has_material_problem(text)
+                and not re.search(r"\b(?:not (?:fully )?(?:traceable|grounded)|unsupported|misattribut\w*|inaccurate|inconsistent dates)\b", text, re.I))
+
+
 def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dict] | None = None,
                       plan: dict | None = None) -> dict[str, Any] | None:
     reported_type = str(issue.get("type") or "missing_type")
@@ -209,7 +225,12 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
         or re.search(r"\bno (?:actual )?defect\.?$", description.casefold())
         or re.search(r"\bno issues?(?: with (?:the )?content| found)?[.!\s]*$", description, re.I)
     )
-    material_text = re.sub(r"\bunless\b[^.!?\n]*(?:[.!?]|$)", "", description, flags=re.I)
+    presentation_text = description
+    if issue_type in {"internal_inconsistency", "evidence_mismatch"}:
+        # Only a standalone denial is affirmative. Keep all surrounding factual objections.
+        presentation_text = re.sub(r"(?im)(^|[.!?;])\s*no fabricated content\s*(?=[.;!?\n]|$)",
+                                   r"\1 No fabrication", description)
+    material_text = re.sub(r"\bunless\b[^.!?\n]*(?:[.!?]|$)", "", presentation_text, flags=re.I)
     explicitly_informational = bool(re.search(
         r"\b(?:not a material failure|not a defect|informational|no action(?: required)?)\b",
         description + " " + recommended_action, re.I,
@@ -220,6 +241,10 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
         and bool(re.search(r"\b(?:consider|optionally|may|could)\b", recommended_action, re.I))
     )
     material_problem = _has_material_problem(material_text)
+    if issue_type == "thin_evidence_repeated" and not material_problem:
+        severity = "advisory"
+    if issue_type in {"internal_inconsistency", "evidence_mismatch"} and _supported_presentation_issue(presentation_text):
+        severity = "advisory"
     if issue_type in {
         "generation_under_utilized", "requirement_omission", "omitted_evidence_used",
         "summary_target_role_missing", "summary_experience_claim_missing",
@@ -241,6 +266,9 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
     elif optional and issue_type in {"ai_tone", "style_only", "resume_repetitive_opening", "concise_but_relevant", "jd_wording_repeated"} and not _has_material_problem(description):
         severity, category = "advisory", "writing"
     source_id = _verbatim_source_id(issue, content, ckb or [], plan or {}) if optional else None
+    if issue_type in {"internal_inconsistency", "evidence_mismatch"} and material_problem:
+        source_id = None
+        severity, category = ISSUE_SEVERITY[issue_type], "factual"
     if source_id:
         severity, category = "advisory", "consistency"
         recommended_action = "The quoted duty is verbatim in selected evidence for the same employer, role and period; retain the supported fact and review wording only."
@@ -386,6 +414,8 @@ def normalise_saved_review(review: dict[str, Any], **context) -> dict[str, Any]:
                 findings.append(finding)
         findings = deduplicate_findings(findings)
         result["results"].append({**row, "issues": findings, "status": "fail" if findings_block_release(findings) else "pass"})
+    if "remaining_issues" in review and review.get("generation_status") != "needs_ckb_update" and had_findings:
+        result["remaining_issues"] = [issue for row in result["results"] for issue in row["issues"]]
     if review.get("status") in {"pending", "provider_failed"}:
         status = review["status"]
     elif any(row["status"] == "fail" for row in result["results"]):

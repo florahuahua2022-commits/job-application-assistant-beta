@@ -13,6 +13,62 @@ from app.reviewer_core import (
 
 
 class SharedReviewerCoreTests(unittest.TestCase):
+    def test_summary_opening_without_explicit_source_confirmation_stays_blocking(self):
+        description = ("The Summary uses a role label rather than the action-led opening required. "
+                       "It is a generic statement, not a concrete supported action, and repeats the aggregate tenure.")
+        self.check_saved_quality("internal_inconsistency", description, True)
+
+    def test_technically_supported_back_reference_is_advisory(self):
+        description = ("The Summary uses a vague back-reference. The back-reference is technically supported "
+                       "but weak and the closing repeats the aggregate claim.")
+        self.check_saved_quality("internal_inconsistency", description, False)
+        self.check_saved_quality("internal_inconsistency", description + " The dates contradict the source.", True)
+
+    def test_negated_fabrication_in_supported_thin_duplication_is_advisory(self):
+        description = ("The first bullet at Fictional Observatory is so generic that it repeats another. "
+                       "The fact is supported. No fabricated content; flagging as thin duplication.")
+        self.check_saved_quality("evidence_mismatch", description, False)
+        for problem in ("Wrong employer.", "The dates were fabricated.", "The duty is unsupported.",
+                        "The level of responsibility is overstated."):
+            self.check_saved_quality("evidence_mismatch", description + " " + problem, True)
+
+    def check_saved_quality(self, kind, description, blocking):
+        review = normalise_document_review({"status": "fail", "issues": [{
+            "type": kind, "severity": "critical", "blocks_release": True, "description": description,
+        }]}, "tailored_resume")
+        for result in (review, normalise_saved_review(review)):
+            self.assertEqual(result["status"], "fail" if blocking else "pass")
+            finding = result["results"][0]["issues"][0]
+            self.assertEqual(finding["severity"], "critical" if blocking else "advisory")
+            self.assertIs(finding["blocks_release"], blocking)
+
+    def test_supported_presentation_only_findings_survive_saved_review_as_advice(self):
+        cases = [
+            ("internal_inconsistency", "The Summary opens with a role label rather than an action-led sentence and repeats tenure. The facts are supported by the source."),
+            ("internal_inconsistency", "The Summary uses a vague back-reference at that agency and repeats the duration. No fabrication."),
+            ("evidence_mismatch", "The first bullet at Fictional Works is a generic role-scope statement. It is traceable to the CKB."),
+        ]
+        for kind, description in cases:
+            with self.subTest(description=description):
+                review = normalise_document_review({"status": "fail", "issues": [
+                    {"type": kind, "description": description, "severity": "critical", "blocks_release": True}
+                ]}, "tailored_resume")
+                self.assertEqual(review["status"], "pass")
+                saved = normalise_saved_review({**review, "remaining_issues": [{"blocks_release": True}]})
+                self.assertEqual(saved["remaining_issues"], saved["results"][0]["issues"])
+                self.assertEqual(saved["remaining_issues"][0]["severity"], "advisory")
+                self.assertFalse(saved["remaining_issues"][0]["blocks_release"])
+
+    def test_generic_wording_does_not_excuse_factual_conflicts_or_missing_support(self):
+        for kind in ("internal_inconsistency", "evidence_mismatch", "unsupported_claim", "unsupported_inference"):
+            for suffix in ("", " Supported by the source but attributed to the wrong employer.",
+                           " No fabrication, but the dates contradict the source.",
+                           " Supported by the source but the duty is overstated.",
+                           " Supported by the source but the title is unsupported."):
+                review = normalise_document_review({"issues": [{"type": kind,
+                    "description": "Generic role-scope bullet." + suffix}]}, "tailored_resume")
+                self.assertEqual(normalise_saved_review(review)["status"], "fail")
+
     def test_evidence_matched_slot_omission_is_advisory(self):
         finding = normalise_finding({
             "type": "requirement_omission",
