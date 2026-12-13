@@ -692,6 +692,27 @@ Depending on the specific department and level, your day-to-day responsibilities
         self.assertEqual(result["company"], "Randstad")
         self.assertEqual(result["position_title"], "Project Officers")
 
+    def test_generic_relationship_objects_are_not_company_names(self):
+        for generic in ("Sales", "Customers", "Clients", "Teams", "Stakeholders", "Suppliers"):
+            with self.subTest(generic=generic):
+                result = parse_job_ad_text(f"""Job title: Fictional Coordinator
+About the Role
+You will work with {generic}, coordinating detailed fictional schedules, records and reports across several active projects.
+What You Will Bring
+Strong communication, administration, planning and organisational skills are required for this fictional opportunity.
+""")
+                self.assertEqual(result["company"], "")
+
+    def test_capitalised_company_after_with_is_still_extracted(self):
+        result = parse_job_ad_text("""Job title: Fictional Coordinator
+About the Role
+You will work with Example Projects Pty Ltd, coordinating detailed fictional schedules, records and reports across active projects.
+What You Will Bring
+Strong communication, administration, planning and organisational skills are required for this fictional opportunity.
+""")
+
+        self.assertEqual(result["company"], "Example Projects Pty Ltd")
+
     def test_opportunities_heading_and_what_we_are_looking_for_are_not_identity(self):
         for heading in ("About the Opportunities", "About Us", "What We Offer"):
             with self.subTest(heading=heading):

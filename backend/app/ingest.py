@@ -907,12 +907,18 @@ def parse_job_ad_text(raw_text: str, previous_companies: list[str] | None = None
     company_patterns = (
         r"(?im)^\s*([A-Z][A-Za-z0-9&.'’ -]{2,100}?)\s+(?:is|are)\s+(?:growing|seeking|looking|hiring)\b",
         r"(?im)^\s*why\s+join\s+([A-Z][A-Za-z0-9&.'’ -]{2,100}?)\s*$",
-        r"(?i)\b(?:with|at)\s+([A-Z][A-Za-z0-9&.'’ -]{2,80}?)(?=\s*[,.;]|\s+(?:you|we|our|for|to|as)\b)",
+        r"\b(?:[Ww]ith|[Aa]t)\s+([A-Z][A-Za-z0-9&.'’ -]{2,80}?)(?=\s*[,.;]|\s+(?:[Yy]ou|[Ww]e|[Oo]ur|[Ff]or|[Tt]o|[Aa]s)\b)",
     )
+    generic_company_values = {
+        "sales", "customer", "customers", "client", "clients", "team", "teams",
+        "stakeholder", "stakeholders", "supplier", "suppliers",
+    }
     for pattern in company_patterns if not company else ():
         for match in re.finditer(pattern, text):
             candidate = _plain_ad_line(match.group(1))
-            if not excluded_heading.search(candidate) and not re.match(r"(?i)^(?:we|our|you|your)\b", candidate):
+            if (candidate.casefold() not in generic_company_values
+                    and not excluded_heading.search(candidate)
+                    and not re.match(r"(?i)^(?:we|our|you|your)\b", candidate)):
                 company = candidate
                 break
         if company:
