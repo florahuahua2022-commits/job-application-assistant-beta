@@ -993,6 +993,59 @@ Other grounded work."""
         self.assertIn("0400000000", response.json()["content"])
         self.assertIn("alex@example.com", response.json()["content"])
 
+    def test_resume_filters_unsupported_key_skills_before_each_save_boundary(self):
+        application_id = self.seed(required=("resume",))
+        with Session(self.engine) as session:
+            application = session.get(JobApplication, application_id)
+            profile = session.exec(select(ApplicantProfile)).first()
+            requirements = json.loads(application.application_requirements_json)
+            requirements["source"] = "source_aware_parser"
+            application.application_requirements_json = json.dumps(requirements)
+            application.application_decision_json = json.dumps({
+                "schema_version": "1.0", "status": "ready", "application_recommendation": "apply",
+                "inputs": decision_inputs(json.loads(application.job_model_json), requirements, [], profile),
+                "requirements": [], "questions": [], "blocking_issues": [],
+            })
+            session.add(application); session.commit()
+        plan = {
+            "required_sections": ["Professional Summary", "Key Skills", "Work Experience"],
+            "selected_evidence": [{"evidence_id": "EV_MEETINGS"}],
+            "source_groups": [{
+                "evidence_ids": ["EV_MEETINGS"],
+                "source_detail": "Coordinated internal meetings.",
+            }],
+            "roles": [],
+        }
+        draft = """## Professional Summary
+Grounded support.
+## Key Skills
+- Internal meeting coordination
+- Invented leadership
+## Work Experience
+Grounded work."""
+        repaired = draft.replace("- Invented leadership", "- Fabricated strategy")
+
+        def repair(filtered_draft, *_args):
+            self.assertNotIn("Invented leadership", filtered_draft)
+            self.assertIn("Internal meeting coordination", filtered_draft)
+            return repaired, {"status": "pass", "results": []}
+
+        with patch("app.main.match_evidence_batch", return_value={"schema_version": "1.0", "matches": [], "unused_evidence": []}), patch(
+            "app.main.build_resume_curation_plan", return_value=plan,
+        ), patch("app.main.generate_draft", return_value=draft), patch(
+            "app.main.repair_tailored_resume", side_effect=repair,
+        ):
+            response = self.client.post("/generate", json={"application_id": application_id, "document_type": "tailored_resume"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("Fabricated strategy", response.json()["content"])
+        review = json.loads(response.json()["reviewer_json"])
+        findings = [issue for result in review.get("results") or [] for issue in result.get("issues") or []]
+        advisory = [issue for issue in findings if issue.get("type") == "key_skill_label_removed"]
+        self.assertEqual(len(advisory), 1)
+        self.assertFalse(advisory[0]["blocks_release"])
+        self.assertEqual(advisory[0]["severity"], "advisory")
+
     def test_reviewer_provider_failure_keeps_same_draft_for_safe_retry(self):
         application_id = self.seed(required=("cover_letter",))
         with Session(self.engine) as session:
