@@ -13,6 +13,20 @@ from app.reviewer_core import normalise_finding, normalise_saved_review
 
 
 class SourceClassificationTests(unittest.TestCase):
+    def test_skill_cleanup_preserves_other_claims_and_labels_still_in_content(self):
+        stale = {"type": "unsupported_claim", "description": main.KEY_SKILL_TRACEABILITY,
+                 "location": "Imaginary skill", "blocks_release": True}
+        other = {**stale, "description": "The employer is wrong."}
+        current = {**stale, "location": "Retained label"}
+        issues = [stale, other, current]
+        cleaned = main.remove_stale_skill_findings(
+            {"results": [{"issues": issues}], "remaining_issues": issues, "quality_issues": issues},
+            ["Imaginary skill", "Retained label"], "## Key Skills\n- Retained label")
+        self.assertEqual(cleaned["results"][0]["issues"], [other, current])
+        self.assertEqual(cleaned["remaining_issues"], [other, current])
+        self.assertEqual(cleaned["quality_issues"], [other, current])
+        self.assertEqual(normalise_saved_review({**cleaned, "status": "fail"})["status"], "fail")
+
     def setUp(self):
         self.quote = "Assisted in sorting coloured telescope tokens."
         self.section = "Work Experience > Imaginary Moon Workshop > Token Clerk"
@@ -25,7 +39,7 @@ class SourceClassificationTests(unittest.TestCase):
                      "include_role_header": True, "selected_evidence_ids": ["EV_SYNTHETIC"]}
         self.plan = {"roles": [self.role], "selected_evidence": [{"evidence_id": "EV_SYNTHETIC"}]}
         self.content = "## Work Experience\n### Token Clerk | Imaginary Moon Workshop\nJan 2018 - Dec 2019\n- " + self.quote
-        self.issue = {"type": "evidence_mismatch", "description": "The token duty overstates responsibility.",
+        self.issue = {"type": "evidence_mismatch", "description": "Check the responsibility wording of the token duty.",
                       "location_kind": "exact_quote", "location": self.quote,
                       "recommended_action": "Weaken the token duty."}
 
@@ -77,6 +91,12 @@ class SourceClassificationTests(unittest.TestCase):
                      "The repeated phrase gives the wrong contact details."]:
             with self.subTest(text=text):
                 self.assertTrue(normalise_finding({"type": "jd_wording_repeated", "description": text})["blocks_release"])
+
+    def test_verbatim_duty_does_not_override_explicit_material_mismatch(self):
+        for description in ("The token duty overstates responsibility.", "The duty names the wrong employer."):
+            finding = self.classify({**self.issue, "description": description})
+            self.assertTrue(finding["blocks_release"])
+            self.assertNotIn("source_evidence_id", finding)
 
     def test_verbatim_same_role_duty_is_advisory_with_reason(self):
         for kind in ("evidence_mismatch", "unsupported_inference"):

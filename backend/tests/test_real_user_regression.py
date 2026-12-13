@@ -1028,13 +1028,18 @@ Grounded work."""
         def repair(filtered_draft, *_args):
             self.assertNotIn("Invented leadership", filtered_draft)
             self.assertIn("Internal meeting coordination", filtered_draft)
-            return repaired, {"status": "pass", "results": []}
+            stale = {"type": "unsupported_claim", "location": "Fabricated strategy",
+                     "description": "Every material term in a Key Skills label must be traceable to one selected evidence record.",
+                     "blocks_release": True, "severity": "critical"}
+            rows = [{"criteria_id": "tailored_resume", "status": "fail", "issues": [stale]}]
+            return repaired, {"status": "fail", "generation_status": "needs_review", "results": rows,
+                              "remaining_issues": [stale], "versions": [{"review": {"results": rows}}]}
 
         with patch("app.main.match_evidence_batch", return_value={"schema_version": "1.0", "matches": [], "unused_evidence": []}), patch(
             "app.main.build_resume_curation_plan", return_value=plan,
         ), patch("app.main.generate_draft", return_value=draft), patch(
             "app.main.repair_tailored_resume", side_effect=repair,
-        ):
+        ), patch("app.main.provider_response_telemetry", return_value={}):
             response = self.client.post("/generate", json={"application_id": application_id, "document_type": "tailored_resume"})
 
         self.assertEqual(response.status_code, 200, response.text)
@@ -1042,6 +1047,10 @@ Grounded work."""
         review = json.loads(response.json()["reviewer_json"])
         findings = [issue for result in review.get("results") or [] for issue in result.get("issues") or []]
         advisory = [issue for issue in findings if issue.get("type") == "key_skill_label_removed"]
+        self.assertEqual(review["status"], "pass")
+        self.assertEqual(review["remaining_issues"], advisory)
+        self.assertEqual(len(review["versions"][0]["review"]["results"]), 1)
+        self.assertTrue(review["versions"][0]["review"]["results"][0]["issues"][0]["blocks_release"])
         self.assertEqual(len(advisory), 1)
         self.assertFalse(advisory[0]["blocks_release"])
         self.assertEqual(advisory[0]["severity"], "advisory")

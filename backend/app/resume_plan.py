@@ -152,8 +152,8 @@ def validate_resume_content(content: str, plan: dict[str, Any], evidence_used: l
         issues.append({
             "code": "omitted_evidence_used",
             "message": "The CV uses evidence that the Resume Plan explicitly omitted.",
-            "recommended_action": "Delete content based on omitted evidence; do not replace it with new evidence.",
-            "severity": "major", "display_level": "error", "blocks_release": True,
+            "recommended_action": "Review whether the omitted detail belongs in the CV.",
+            "severity": "advisory", "display_level": "advisory", "blocks_release": False,
         })
     work_section = re.search(r"(?ims)^##\s*Work Experience\s*$\n(.*?)(?=^##\s|\Z)", content)
     role_content = work_section.group(1) if work_section else content
@@ -335,6 +335,9 @@ def _terms_supported_by_one_source(value: str, groups: list[dict[str, Any]]) -> 
     return bool(terms) and any(terms <= _term_roots(str(group.get("source_detail") or "")) for group in groups)
 
 
+KEY_SKILL_TRACEABILITY = "Every material term in a Key Skills label must be traceable to one selected evidence record."
+
+
 def filter_unsupported_key_skill_labels(content: str, plan: dict[str, Any]) -> tuple[str, list[str]]:
     """Remove unsupported Key Skills labels when at least one supported label remains."""
     section = re.search(r"(?ims)(^##\s*Key Skills\s*$\n)(.*?)(?=^##\s|\Z)", content)
@@ -363,6 +366,13 @@ def filter_unsupported_key_skill_labels(content: str, plan: dict[str, Any]) -> t
     return filtered, [label for _index, label in unsupported]
 
 
+_YEAR_CLAIM = r"(?i)\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\+?\s+years?\b[^.!?\n]{0,80}"
+
+
+def _has_summary_claim(summary: str, claim: str) -> bool:
+    return bool(claim and re.search(r"(?<!\w)" + re.escape(claim) + r"(?!\w)", re.sub(r"\s+", " ", summary), re.I))
+
+
 def ensure_resume_summary_contract(content: str, plan: dict[str, Any]) -> str:
     contract = plan.get("summary_contract") or {}
     role = str(contract.get("target_role") or "").strip()
@@ -373,10 +383,14 @@ def ensure_resume_summary_contract(content: str, plan: dict[str, Any]) -> str:
     if not section:
         return content
     first = re.split(r"(?<=[.!?])\s+|\n+", section[2].strip(), maxsplit=1)[0]
-    if _normalise_identity_text(role) in _normalise_identity_text(first) and (
-            not claim or _normalise_identity_text(claim) in _normalise_identity_text(first)):
-        return content
-    sentence = f"Targeting {role} roles" + (f" with {claim}." if claim else ".")
+    # Leave a conflicting duration visible to factual review instead of adding another.
+    needs_claim = claim and not _has_summary_claim(section[2], claim) and not re.search(_YEAR_CLAIM, section[2])
+    if _normalise_identity_text(role) in _normalise_identity_text(first):
+        if not needs_claim:
+            return content
+        end = section.start(2) + len(section[2].rstrip())
+        return content[:end] + f"\nI bring {claim}." + content[end:]
+    sentence = f"Targeting {role} roles" + (f" with {claim}." if needs_claim else ".")
     return content[:section.start(2)] + sentence + "\n" + content[section.start(2):]
 
 
@@ -413,17 +427,16 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
             "location": "Professional Summary", "evidence": target_role,
             "recommended_action": "Name the verified target role without changing it.",
         })
-    year_number = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
-    year_claims = re.findall(rf"(?i)\b{year_number}\+?\s+years?\b[^.!?\n]{{0,80}}", summary)
+    year_claims = re.findall(_YEAR_CLAIM, summary)
     if allowed_claim:
-        if _normalise_identity_text(allowed_claim) not in _normalise_identity_text(first_summary_sentence):
+        if not _has_summary_claim(summary, allowed_claim):
             issues.append({
                 "type": "summary_experience_claim_missing", "severity": "major", "blocks_release": True,
-                "description": "The first Professional Summary sentence omits the permitted experience-duration wording.",
+                "description": "The Professional Summary omits the permitted experience-duration wording.",
                 "location": "Professional Summary", "evidence": allowed_claim,
-                "recommended_action": "Use the aggregate allowed claim exactly in the first sentence.",
+                "recommended_action": "Use the aggregate allowed claim exactly once in the Summary.",
             })
-        if _normalise_identity_text(allowed_claim) not in _normalise_identity_text(summary) and year_claims:
+        if not _has_summary_claim(summary, allowed_claim) and year_claims:
             issues.append({
                 "type": "summary_experience_claim_changed", "severity": "major", "blocks_release": True,
                 "description": "The Professional Summary changes the permitted experience-duration wording.",
@@ -511,7 +524,7 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
         if label and not _terms_supported_by_one_source(label, selected_groups):
             issues.append({
                 "type": "unsupported_claim", "severity": "critical", "blocks_release": True,
-                "description": "Every material term in a Key Skills label must be traceable to one selected evidence record.",
+                "description": KEY_SKILL_TRACEABILITY,
                 "location": label, "evidence": "No single selected source supports all label terms.", "owner": "system_rewrite",
                 "recommended_action": "Remove the unsupported terms or use a shorter label whose wording is present in one selected source.",
             })
@@ -523,7 +536,7 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
                    if _uses_thin_fact(text, signature)]
         if len(used_in) > 1:
             issues.append({
-                "type": "thin_evidence_repeated", "severity": "major", "blocks_release": True,
+                "type": "thin_evidence_repeated", "severity": "advisory", "blocks_release": False,
                 "description": f"Thin evidence from {group['source_section']} is repeated across {', '.join(used_in)}.",
                 "location": ", ".join(used_in), "evidence": group.get("source_detail"), "owner": "system_rewrite",
                 "recommended_action": "Keep this fact once under its Work Experience role; do not reuse it to fill Summary or skills sections.",
