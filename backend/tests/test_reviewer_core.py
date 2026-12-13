@@ -13,6 +13,23 @@ from app.reviewer_core import (
 
 
 class SharedReviewerCoreTests(unittest.TestCase):
+    def test_evidence_matched_slot_omission_is_advisory(self):
+        finding = normalise_finding({
+            "type": "requirement_omission",
+            "description": "A Cover Letter priority has no evidence-matched narrative slot.",
+        })
+
+        self.assertFalse(finding["blocks_release"])
+        self.assertEqual(finding["display_level"], "advisory")
+
+    def test_no_evidence_for_unsupported_claim_still_blocks(self):
+        finding = normalise_finding({
+            "type": "unsupported_claim",
+            "description": "There is no evidence for this claim.",
+        })
+
+        self.assertTrue(finding["blocks_release"])
+
     def test_quality_omissions_are_nonblocking_but_factual_findings_still_block(self):
         nonblocking = ("generation_under_utilized", "requirement_omission", "omitted_evidence_used",
                        "summary_target_role_missing", "summary_experience_claim_missing")

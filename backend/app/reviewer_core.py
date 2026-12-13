@@ -57,7 +57,7 @@ def _has_material_problem(text: str) -> bool:
     # Negated approval is not an approval; these cues also protect mixed findings.
     return bool(re.search(
         r"\b(?:unsupported|fabricated|invented|overstat\w*|upgrad\w*|wrong|incorrect|"
-        r"conflict\w*|contradict\w*|mismatch|unverified|does not establish|not supported|no (?:source|evidence)|"
+        r"conflict\w*|contradict\w*|mismatch|unverified|does not establish|not supported|no (?:source|evidence(?!-matched))|"
         r"absent from (?:the )?source|differs? from|not (?:match|confirmed|evidenced|established|sourced)|"
         r"without (?:source|evidence|support)|jd.only|not in (?:the )?source)\b", text, re.I,
     ) or (re.search(r"\b(?:cv|document|letter)\b[^.;\n]*\b(?:says|states|claims|reports)\b", text, re.I)
@@ -258,7 +258,7 @@ def normalise_finding(issue: dict[str, Any], *, content: str = "", ckb: list[dic
         "recommended_action": recommended_action,
         "blocks_release": severity in {"critical", "major"},
     }
-    if category != "factual":
+    if category != "factual" or severity == "advisory":
         finding.update(category=category, display_level=display_level)
     if source_id:
         finding.update(classification_reason="verbatim_same_role_source", source_evidence_id=source_id)
