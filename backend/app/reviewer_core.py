@@ -43,6 +43,7 @@ ISSUE_SEVERITY = {
     "summary_experience_claim_changed": "major",
     "summary_experience_claim_missing": "major",
     "summary_tenure_attached_to_title": "major",
+    "summary_tenure_scope_expanded": "major",
     "summary_bullet_repetition": "advisory",
     "summary_too_long": "advisory",
     "cover_letter_too_long": "advisory",

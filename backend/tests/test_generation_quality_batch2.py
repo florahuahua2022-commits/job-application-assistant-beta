@@ -223,6 +223,29 @@ class BulletBudgetTests(unittest.TestCase):
 
 
 class SummaryContractTests(unittest.TestCase):
+    def test_tenure_scope_requires_immediate_contract_environment(self):
+        claim = "11+ years of total employment experience"
+        contract = {"target_role": "Business Administration Manager", "allowed_experience_claim": claim,
+                    "work_environment": {"text": "public-sector administration", "evidence_ids": ["PUBLIC"]}}
+        plan = {"summary_contract": contract}
+        opening = "## Professional Summary\nBusiness Administration Manager with " + claim
+        for suffix in (" across public-sector administration and project support.",
+                       " across public-sector administration.", " in public-sector administration.",
+                       " within public-sector administration."):
+            result = evaluate_resume_quality(opening + suffix, plan)
+            self.assertEqual(result["status"], "fail")
+            self.assertEqual([item["type"] for item in result["issues"]], ["summary_tenure_scope_expanded"])
+            self.assertTrue(result["issues"][0]["blocks_release"])
+        for suffix in (".", " of public-sector administration.", " across project support.",
+                       ", including project and finance administration roles.", " in public-sector administrations.",
+                       ". At the Department of Communities - Disability Services, checked invoice amounts and codes against supporting records, entered information into Excel and reviewed entries before uploading journals to the system.",
+                       ". At Fictional Authority, maintained registers in public-sector administration."):
+            text = opening + suffix
+            self.assertEqual(ensure_resume_summary_contract(text, plan), text)
+            self.assertEqual(evaluate_resume_quality(text, plan)["issues"], [])
+        del contract["work_environment"]
+        self.assertEqual(evaluate_resume_quality(opening + " across public-sector administration.", plan)["issues"], [])
+
     def test_summary_keeps_original_and_supplies_only_missing_contract_parts(self):
         claim = "8+ years of total employment experience"
         role = "Fictional Coordinator"
@@ -478,6 +501,8 @@ class CoverLetterNarrativeTests(unittest.TestCase):
         resume = build_resume_curation_plan(model, matches, ckb)
         self.assertNotIn("PRIVATE", resume["summary_contract"]["work_environment"]["evidence_ids"])
         self.assertIn("CURRENT-GOV", resume["summary_contract"]["work_environment"]["evidence_ids"])
+        mixed = build_resume_curation_plan(model, matches, [private, current])
+        self.assertEqual(mixed["summary_contract"]["work_environment"]["evidence_ids"], ["CURRENT-GOV"])
 
     def test_no_public_employer_marks_recent_slot_not_available(self):
         private = evidence("PRIVATE", "Coordinator", "Worked with Department of Fictional Services.", organisation="Fictional Private Ltd")
