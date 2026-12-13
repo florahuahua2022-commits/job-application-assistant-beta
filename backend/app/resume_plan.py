@@ -335,6 +335,34 @@ def _terms_supported_by_one_source(value: str, groups: list[dict[str, Any]]) -> 
     return bool(terms) and any(terms <= _term_roots(str(group.get("source_detail") or "")) for group in groups)
 
 
+def filter_unsupported_key_skill_labels(content: str, plan: dict[str, Any]) -> tuple[str, list[str]]:
+    """Remove unsupported Key Skills labels when at least one supported label remains."""
+    section = re.search(r"(?ims)(^##\s*Key Skills\s*$\n)(.*?)(?=^##\s|\Z)", content)
+    if not section:
+        return content, []
+    selected_ids = {str(item.get("evidence_id")) for item in plan.get("selected_evidence") or []}
+    selected_groups = [
+        group for group in plan.get("source_groups") or []
+        if selected_ids.intersection(map(str, group.get("evidence_ids") or []))
+    ]
+    lines = section.group(2).splitlines(keepends=True)
+    labels: list[tuple[int, str]] = []
+    unsupported: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        label = re.sub(r"^\s*[-*•]\s*", "", line).strip()
+        if not label:
+            continue
+        labels.append((index, label))
+        if not _terms_supported_by_one_source(label, selected_groups):
+            unsupported.append((index, label))
+    if not unsupported or len(unsupported) == len(labels):
+        return content, []
+    removed_indexes = {index for index, _label in unsupported}
+    filtered_body = "".join(line for index, line in enumerate(lines) if index not in removed_indexes)
+    filtered = content[:section.start(2)] + filtered_body + content[section.end(2):]
+    return filtered, [label for _index, label in unsupported]
+
+
 def ensure_resume_summary_contract(content: str, plan: dict[str, Any]) -> str:
     contract = plan.get("summary_contract") or {}
     role = str(contract.get("target_role") or "").strip()

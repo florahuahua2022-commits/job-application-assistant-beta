@@ -47,6 +47,7 @@ ISSUE_SEVERITY = {
     "summary_too_long": "advisory",
     "cover_letter_too_long": "advisory",
     "opening_contains_role_detail": "advisory",
+    "key_skill_label_removed": "advisory",
 }
 SHARED_REVIEW_ISSUE_TYPES = set(ISSUE_SEVERITY)
 SKILLS_ISSUE_TYPES = {"generation_under_utilized", "declared_evidence_unused", "requirement_omission", "thin_evidence_repeated", "internal_inconsistency"}

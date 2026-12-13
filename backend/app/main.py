@@ -42,7 +42,7 @@ from .quality import find_writing_quality_issues, repair_sentence_spacing
 from .reviewer_core import normalise_saved_review
 from copy import copy
 from .pack_quality import build_pack_review_payload, document_evidence_issues, persist_selection_contract, required_generated_documents, selection_criteria_context_required, standalone_selection_criteria_required
-from .resume_plan import build_resume_curation_plan, deduplicate_resume_skills, ensure_resume_summary_contract, evaluate_resume_quality, repair_missing_timeline, selected_resume_evidence_ids, validate_resume_content
+from .resume_plan import build_resume_curation_plan, deduplicate_resume_skills, ensure_resume_summary_contract, evaluate_resume_quality, filter_unsupported_key_skill_labels, repair_missing_timeline, selected_resume_evidence_ids, validate_resume_content
 from .release_state import ats_is_current, details_fingerprint, document_is_current, fingerprint, generation_inputs_fingerprint, load_release_state, pack_fingerprint, pack_review_is_current
 from .selection_logic import actual_word_count, build_selection_plan, criteria_requiring_confirmation
 from .source_acquisition import acquire_sources, process_uploaded_document
@@ -3451,6 +3451,7 @@ def generate_document(
         cover_letter_plan = None
         cover_letter_review = None
         resume_review = None
+        removed_key_skill_labels: list[str] = []
         if payload.document_type == "selection_criteria":
             missing_evidence = [item.get("criteria_id") for item in json.loads(selection_plan_json).get("items", []) if not item.get("matched_evidence")]
             if missing_evidence:
@@ -3534,6 +3535,8 @@ def generate_document(
             ]
     if payload.document_type == "tailored_resume":
         content = repair_missing_timeline(content, resume_plan or {})
+        content, removed_labels = filter_unsupported_key_skill_labels(content, resume_plan or {})
+        removed_key_skill_labels.extend(removed_labels)
         validation = validate_resume_content(content, resume_plan or {}, metadata["used_experiences"])
         # Structural failures remain inspectable drafts; the final review blocks release.
     generation_provider = provider_response_telemetry()
@@ -3651,6 +3654,24 @@ def generate_document(
         selection_bundle["content"] = content
     review_result = selection_review or cover_letter_review or resume_review or {}
     content = repair_sentence_spacing(content)
+    if payload.document_type == "tailored_resume":
+        content, removed_labels = filter_unsupported_key_skill_labels(content, resume_plan or {})
+        removed_key_skill_labels.extend(removed_labels)
+        removed_key_skill_labels = list(dict.fromkeys(removed_key_skill_labels))
+        if removed_key_skill_labels:
+            review_result.setdefault("results", []).append({
+                "criteria_id": "resume_key_skills",
+                "status": "pass",
+                "issues": [{
+                    "type": "key_skill_label_removed",
+                    "severity": "advisory",
+                    "blocks_release": False,
+                    "description": "Unsupported Key Skills labels were removed before the resume was saved.",
+                    "evidence": "; ".join(removed_key_skill_labels),
+                    "location": "Key Skills",
+                    "recommended_action": "Review the remaining supported labels; no release-blocking action is required.",
+                }],
+            })
     hard_findings = delivery_issues(content, payload.document_type, profile, aggregate, current_ckb)
     apply_delivery_review(review_result, hard_findings)
     if payload.document_type == "tailored_resume":

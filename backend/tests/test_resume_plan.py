@@ -2,7 +2,7 @@ import json
 import unittest
 
 from app.ckb import build_career_knowledge_base
-from app.resume_plan import RESUME_PLAN_SCHEMA_VERSION, build_resume_curation_plan, compare_resume_plans, evaluate_resume_quality, repair_missing_timeline, resume_evidence_pack, selected_resume_evidence_ids, validate_resume_content
+from app.resume_plan import RESUME_PLAN_SCHEMA_VERSION, build_resume_curation_plan, compare_resume_plans, evaluate_resume_quality, filter_unsupported_key_skill_labels, repair_missing_timeline, resume_evidence_pack, selected_resume_evidence_ids, validate_resume_content
 from app.resume_timeline import timeline_text
 
 
@@ -13,6 +13,65 @@ def evidence(evidence_id, section, action="Grounded work", *, period=None, resul
 
 
 class ResumeCurationPlanTests(unittest.TestCase):
+    @staticmethod
+    def _key_skill_filter_plan():
+        return {
+            "selected_evidence": [{"evidence_id": "EV_MEETINGS"}],
+            "source_groups": [
+                {
+                    "evidence_ids": ["EV_MEETINGS"],
+                    "source_detail": "Coordinated internal meetings and prepared agendas.",
+                },
+                {
+                    "evidence_ids": ["EV_REPORTS"],
+                    "source_detail": "Prepared monthly reports for managers.",
+                },
+            ],
+        }
+
+    def test_key_skill_filter_keeps_label_supported_by_one_selected_source(self):
+        content = "## Key Skills\n- Internal meeting coordination\n\n## Work Experience\nExperience"
+
+        filtered, removed = filter_unsupported_key_skill_labels(content, self._key_skill_filter_plan())
+
+        self.assertEqual(filtered, content)
+        self.assertEqual(removed, [])
+
+    def test_key_skill_filter_removes_label_combining_multiple_sources(self):
+        plan = self._key_skill_filter_plan()
+        plan["selected_evidence"].append({"evidence_id": "EV_REPORTS"})
+        content = "## Key Skills\n- Internal meeting coordination\n- Meeting coordination and report preparation\n\n## Work Experience\nExperience"
+
+        filtered, removed = filter_unsupported_key_skill_labels(content, plan)
+
+        self.assertIn("- Internal meeting coordination", filtered)
+        self.assertNotIn("Meeting coordination and report preparation", filtered)
+        self.assertEqual(removed, ["Meeting coordination and report preparation"])
+
+    def test_key_skill_filter_ignores_support_from_unselected_evidence(self):
+        content = "## Key Skills\n- Internal meeting coordination\n- Monthly report preparation\n\n## Work Experience\nExperience"
+
+        filtered, removed = filter_unsupported_key_skill_labels(content, self._key_skill_filter_plan())
+
+        self.assertNotIn("Monthly report preparation", filtered)
+        self.assertEqual(removed, ["Monthly report preparation"])
+
+    def test_key_skill_filter_accepts_ordinary_grammatical_variants(self):
+        content = "## Key Skills\n- Coordinating internal meetings\n\n## Work Experience\nExperience"
+
+        filtered, removed = filter_unsupported_key_skill_labels(content, self._key_skill_filter_plan())
+
+        self.assertEqual(filtered, content)
+        self.assertEqual(removed, [])
+
+    def test_key_skill_filter_preserves_original_when_every_label_would_be_removed(self):
+        content = "## Key Skills\n- Invented leadership\n\n## Work Experience\nExperience"
+
+        filtered, removed = filter_unsupported_key_skill_labels(content, self._key_skill_filter_plan())
+
+        self.assertEqual(filtered, content)
+        self.assertEqual(removed, [])
+
     def test_repairs_missing_timeline_without_expanding_thin_role(self):
         plan = {"timeline": {"groups": [{"entries": ["Core Color, E-commerce Operations | 2022"]}]}}
         content = "## Work Experience\nCurrent role\n\n## Education & Qualifications\nBachelor of Arts"
