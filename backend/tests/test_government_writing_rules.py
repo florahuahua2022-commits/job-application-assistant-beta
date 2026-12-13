@@ -22,6 +22,7 @@ class GovernmentWritingRulesTests(unittest.TestCase):
         self.assertIn("cover-letter close must add no new applicant fact or generic recap", rules)
         self.assertIn("attach each action phrase to its own employer", rules)
         self.assertIn("action-led", rules)
+        self.assertIn("a separate sentence naming the supporting employer", rules)
         self.assertIn("Repeating a JD requirement alone does not cover", rules)
 
     def test_variant_is_configurable_without_forking_rules(self):

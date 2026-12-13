@@ -429,6 +429,17 @@ def evaluate_resume_quality(content: str, plan: dict[str, Any]) -> dict[str, Any
         })
     year_claims = re.findall(_YEAR_CLAIM, summary)
     if allowed_claim:
+        environment = str((summary_contract.get("work_environment") or {}).get("text") or "").strip()
+        if environment and re.search(
+            rf"(?<!\w){re.escape(allowed_claim)} (?:across|in|within) {re.escape(environment)}(?![\w-])",
+            re.sub(r"\s+", " ", summary), re.I,
+        ):
+            issues.append({
+                "type": "summary_tenure_scope_expanded", "severity": "major", "blocks_release": True,
+                "description": "The Summary attributes total employment tenure to a specific work environment.",
+                "location": "Professional Summary", "location_kind": "section", "evidence": allowed_claim,
+                "recommended_action": "State total tenure separately. Mention the environment only with the employer whose evidence supports it.",
+            })
         if not _has_summary_claim(summary, allowed_claim):
             issues.append({
                 "type": "summary_experience_claim_missing", "severity": "major", "blocks_release": True,

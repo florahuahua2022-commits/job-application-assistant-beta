@@ -9,10 +9,27 @@ from unittest.mock import patch
 from openai import APIConnectionError
 
 from app import ai
-from app.reviewer_core import normalise_document_review
+from app.reviewer_core import normalise_document_review, normalise_saved_review
 
 
 class GenerateDraftTests(unittest.TestCase):
+    def test_repaired_summary_scope_is_checked_even_when_reviewer_passes(self):
+        claim = "8+ years of total employment experience"
+        plan = {"selected_evidence": [{"evidence_id": "PUBLIC"}], "summary_contract": {
+            "allowed_experience_claim": claim, "work_environment": {"text": "public-sector administration",
+                                                                     "evidence_ids": ["PUBLIC"]}}}
+        draft = "## Professional Summary\nCoordinator with " + claim + " across public-sector administration."
+        candidate = draft.replace("across", "within")
+        with patch.object(ai, "_selection_provider_response", return_value='{"status":"pass","issues":[]}'), \
+             patch.object(ai, "auto_fix_tailored_resume", return_value=candidate):
+            _, review = ai.repair_tailored_resume(draft, "[]", "{}", json.dumps(plan))
+        self.assertEqual(review["versions"][1]["content"], candidate)
+        for item in [v["review"] for v in review["versions"]] + [normalise_saved_review(review, plan=plan)]:
+            self.assertEqual(item["status"], "fail")
+            findings = [issue for row in item["results"] for issue in row["issues"]]
+            self.assertEqual([issue["type"] for issue in findings], ["summary_tenure_scope_expanded"])
+            self.assertTrue(findings[0]["blocks_release"])
+
     def test_repair_stops_after_first_non_improving_blocking_review(self):
         def blocking():
             return {"status": "fail", "results": [{"issues": [
@@ -431,6 +448,7 @@ Experience
         self.assertIn("unqualified summary capability", prompt)
         self.assertIn("same skill evidence across Key Skills and Technical Skills", prompt)
         self.assertIn("unsupported setting named in the Summary", prompt)
+        self.assertIn("Accept a standalone total-tenure sentence", prompt)
         self.assertIn("thin selected evidence repeated across CV sections", prompt)
         self.assertIn("adjacent evidence presented without explicit transferable framing", prompt)
         self.assertIn("may name selected earlier examples without enumerating every intervening role", prompt)
@@ -457,6 +475,7 @@ Experience
         self.assertIn("action-led", prompt)
         self.assertIn("Do not replace supported wording with a broader workflow descriptor", prompt)
         self.assertIn("Remove a Key Skills label when the same fact already appears", prompt)
+        self.assertIn("Separate total tenure from the work environment", prompt)
         self.assertIn("every material term in a Key Skills label", prompt)
 
     def test_resume_role_order_fix_moves_complete_kenya_block_only(self):
@@ -1008,6 +1027,7 @@ November 2017 - January 2019
         self.assertIn("Do not call an experience recent", prompt)
         self.assertIn("one section only", prompt)
         self.assertIn("Its first sentence must contain summary_contract.target_role", prompt)
+        self.assertIn("summary_contract.work_environment is optional", prompt)
         self.assertNotIn("Do not open the summary with generic", prompt)
         self.assertIn("JD may select or prioritise evidence", prompt)
         self.assertIn("explain relevance using only the selected CKB's own action, object, tool, context or scope", prompt)
