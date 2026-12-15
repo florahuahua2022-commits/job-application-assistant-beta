@@ -16,6 +16,7 @@ from app.job_model import build_job_model
 from app.main import app
 from app.models import ApplicantProfile, GeneratedDocument, JobApplication, QualityCheckResponse, Resume
 from app.release_state import pack_fingerprint
+from app.resume_plan import build_resume_curation_plan
 
 
 CONTENT = """Alex Morgan
@@ -212,6 +213,53 @@ class AtsVerificationEndpointTests(unittest.TestCase):
                 "result": {"status": "pass", "blocks_release": False, "skipped": True, "skip_reason": "No candidates", "results": []},
             }})
             session.add(application); session.commit()
+
+    def post_plan(self, plan, *, reviewed=True):
+        with Session(self.engine) as session:
+            document = session.get(GeneratedDocument, self.document_id)
+            document.structured_content_json = json.dumps(plan)
+            if not reviewed:
+                document.reviewer_json = "{}"
+            session.commit()
+        self.allow_release_prerequisites()
+        final = QualityCheckResponse(ready=True, issues=[], checked_documents=["cover_letter", "tailored_resume"])
+        with patch("app.main.quality_check", return_value=final):
+            return self.client.post(f"/documents/{self.document_id}/ats-check", json={"format": "docx", "template": "classic"})
+
+    def test_generated_v3_plan_passes_ats_endpoint(self):
+        matches = {"matches": [{"criteria_id": "C1", "matched_evidence": ["E1", "E2"], "match_type": "direct"}]}
+        plan = build_resume_curation_plan(JOB, matches, [dict(item, evidence_type="experience") for item in CKB])
+        self.assertEqual(plan["schema_version"], "3.0")
+        self.assertTrue(plan["roles"])
+        response = self.post_plan(plan)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["ready"])
+
+    def assert_invalid_plan(self, plan):
+        response = self.post_plan(plan)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "Generate the Resume with a valid current Resume Plan before ATS verification.")
+
+    def test_unknown_resume_plan_version_is_rejected(self):
+        self.assert_invalid_plan(dict(PLAN, schema_version="9.9"))
+
+    def test_v3_requires_roles_list(self):
+        plan = dict(PLAN, schema_version="3.0")
+        del plan["roles"]
+        self.assert_invalid_plan(plan)
+        self.assert_invalid_plan(dict(plan, roles={}))
+
+    def test_legacy_resume_plan_versions_remain_supported(self):
+        for version in ("1.0", "1.1", "2.0"):
+            with self.subTest(version=version):
+                response = self.post_plan(dict(PLAN, schema_version=version))
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.json()["ready"])
+
+    def test_v3_still_requires_passing_review(self):
+        response = self.post_plan(dict(PLAN, schema_version="3.0"), reviewed=False)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "Review the current Resume before ATS verification.")
 
     def test_resume_check_persists_exact_artifact_identity_without_mutating_document(self):
         self.allow_release_prerequisites()

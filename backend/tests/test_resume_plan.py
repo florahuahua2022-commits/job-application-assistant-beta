@@ -2,6 +2,7 @@ import json
 import unittest
 
 from app.ckb import build_career_knowledge_base
+from app.resume_plan import SUPPORTED_RESUME_PLAN_SCHEMA_VERSIONS
 from app.resume_plan import RESUME_PLAN_SCHEMA_VERSION, build_resume_curation_plan, compare_resume_plans, evaluate_resume_quality, filter_unsupported_key_skill_labels, repair_missing_timeline, resume_evidence_pack, selected_resume_evidence_ids, validate_resume_content
 from app.resume_timeline import timeline_text
 
@@ -526,6 +527,9 @@ Jan 2010 - Dec 2010"""
         self.assertIsInstance(plan["roles"][1]["max_bullets"], int)
         self.assertEqual([item["evidence_id"] for item in plan["selected_evidence"]], ["EA1", "EA2", "EA3"])
         self.assertEqual([item["evidence_id"] for item in resume_evidence_pack(json.dumps(ckb), json.dumps(plan))], ["EA1", "EA2", "EA3"])
+
+    def test_current_plan_version_is_supported_by_ats(self):
+        self.assertIn(RESUME_PLAN_SCHEMA_VERSION, SUPPORTED_RESUME_PLAN_SCHEMA_VERSIONS)
 
     def test_finance_target_promotes_current_finance_role(self):
         ckb = [evidence("FIN", "Work > Finance", "Prepared reconciliations", period={"start": "2024", "end": "Current"}), evidence("EA", "Work > EA")]
