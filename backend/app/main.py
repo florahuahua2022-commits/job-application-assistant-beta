@@ -40,7 +40,7 @@ from .pack_credits import ManualTopupRequest, ManualTopupResponse, PackCreditAcc
 from .outcome_learning import build_outcome_signals, build_submission_snapshot, load_outcome, outcome_event, set_events, validate_outcome
 from .quality import find_writing_quality_issues, repair_sentence_spacing
 from .reviewer_core import normalise_saved_review
-from .resume_plan import KEY_SKILL_TRACEABILITY
+from .resume_plan import KEY_SKILL_TRACEABILITY, SUPPORTED_RESUME_PLAN_SCHEMA_VERSIONS
 from copy import copy
 from .pack_quality import build_pack_review_payload, document_evidence_issues, persist_selection_contract, required_generated_documents, selection_criteria_context_required, standalone_selection_criteria_required
 from .resume_plan import build_resume_curation_plan, deduplicate_resume_skills, ensure_resume_summary_contract, evaluate_resume_quality, filter_unsupported_key_skill_labels, repair_missing_timeline, selected_resume_evidence_ids, validate_resume_content
@@ -3032,7 +3032,7 @@ def ats_check_generated_resume(
         ckb = json.loads(master_resume.ckb_json or "[]")
     except (json.JSONDecodeError, TypeError) as error:
         raise HTTPException(409, "Resume verification metadata is invalid.") from error
-    if plan.get("schema_version") not in {"1.0", "1.1", "2.0"} or not isinstance(plan.get("roles"), list):
+    if plan.get("schema_version") not in SUPPORTED_RESUME_PLAN_SCHEMA_VERSIONS or not isinstance(plan.get("roles"), list):
         raise HTTPException(409, "Generate the Resume with a valid current Resume Plan before ATS verification.")
     if reviewer.get("status") != "pass":
         raise HTTPException(409, "Review the current Resume before ATS verification.")

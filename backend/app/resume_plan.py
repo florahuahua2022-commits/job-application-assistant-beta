@@ -10,6 +10,7 @@ from .delivery_checks import is_public_employer
 
 
 RESUME_PLAN_SCHEMA_VERSION = "3.0"
+SUPPORTED_RESUME_PLAN_SCHEMA_VERSIONS = frozenset({"1.0", "1.1", "2.0", RESUME_PLAN_SCHEMA_VERSION})
 
 _ROLE_GENERIC_WORDS = {
     "ability", "background", "beneficial", "excellent", "experience", "preferred", "skills", "strong",
