@@ -184,3 +184,6 @@
   color: #334155;
 }
 .reviewAdvisory > summary { cursor: pointer; font-weight: 600; }
+
+#application-diagnosis { scroll-margin-top: 6rem; }
+.requirementsCard .applicationNotice { margin: 12px 0 0; overflow-wrap: anywhere; }

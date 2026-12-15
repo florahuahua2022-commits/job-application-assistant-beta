@@ -48,6 +48,9 @@ async function openDiagnosis(page: Page, category: keyof typeof messages) {
 for (const category of Object.keys(messages) as (keyof typeof messages)[]) {
   test(`renders ${category} diagnosis message`, async ({ page }) => {
     await openDiagnosis(page, category);
-    await expect(page.locator(".applicationNotice")).toHaveText(messages[category]);
+    const notice = page.locator(".requirementsCard .applicationNotice");
+    await expect(notice).toHaveText(messages[category]);
+    await expect(notice).toHaveAttribute("role", "status");
+    await expect(notice).toHaveAttribute("aria-live", "polite");
   });
 }

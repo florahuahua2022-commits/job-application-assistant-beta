@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { creditStatus, diagnoseThenGenerate, generationWorkflowIsBusy, packCreditCost } from "./generationFlow.ts";
+import { scrollToDiagnosis, creditStatus, diagnoseThenGenerate, generationWorkflowIsBusy, packCreditCost } from "./generationFlow.ts";
 
 test("diagnosis runs before generation", async () => {
   const calls = [];
@@ -89,4 +89,48 @@ test("credit status disables generation with a clear top-up path", () => {
   assert.deepEqual(creditStatus(1, 2, "support@example.com"), {
     blocked: true, message: "This pack needs 2 credits, but you have 1. Contact support@example.com to add more credits.",
   });
+});
+
+test("only paused generation scrolls after rendering, respecting reduced motion and application changes", async () => {
+  for (const status of ["blocked", "needs_confirmation", "ready"]) {
+    for (const reduced of [true, false]) {
+      const calls = [];
+      const frames = [];
+      let view = 1;
+      const browser = {
+        requestAnimationFrame: callback => frames.push(callback),
+        matchMedia(query) {
+          assert.equal(query, "(prefers-reduced-motion: reduce)");
+          return { matches: reduced };
+        },
+        document: { getElementById(id) {
+          assert.equal(id, "application-diagnosis");
+          return { scrollIntoView: options => calls.push(options) };
+        } },
+      };
+      const outcome = await diagnoseThenGenerate(async () => ({ status }), async () => true, () => {});
+      const schedule = () => scrollToDiagnosis(outcome, () => view === 1, browser);
+      schedule();
+      assert.deepEqual(calls, []);
+      if (status === "ready") {
+        assert.equal(frames.length, 0);
+        continue;
+      }
+      frames.shift()();
+      assert.deepEqual(calls, [{ behavior: reduced ? "instant" : "smooth", block: "start" }]);
+      schedule();
+      view++;
+      frames.shift()();
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test("diagnosis request failure never schedules a scroll", async () => {
+  const frames = [];
+  await assert.rejects(async () => {
+    const outcome = await diagnoseThenGenerate(async () => { throw new Error("offline"); }, async () => true, () => {});
+    scrollToDiagnosis(outcome, () => true, { requestAnimationFrame: callback => frames.push(callback) });
+  }, /offline/);
+  assert.equal(frames.length, 0);
 });
