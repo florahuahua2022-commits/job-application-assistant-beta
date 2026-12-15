@@ -53,3 +53,36 @@ test("pending document review is displayed as incomplete and cannot enable apply
   assert.match(page, /disabled=\{!releaseChecklist\?\.ready\}[^>]*>Download &amp; Apply/);
   assert.doesNotMatch(page, /activeReviewer\.status === "pending"[^\n]{0,200}review complete/);
 });
+
+test("pack feedback is outside the loaded requirements fragment and immediately follows Generate", () => {
+  assert.match(documentCard, /onClick=\{generatePack\}[^]*?<\/button>\s*<\/div>\s*<\/>}\s*\{packNotice && <p className="notice applicationNotice" role="status" aria-live="polite"/);
+  assert.equal(page.match(/className="notice applicationNotice"/g).length, 1);
+  assert.match(page, /<section id="application-diagnosis"/);
+  assert.match(page, /scrollToDiagnosis\(outcome, isCurrent\)/);
+});
+
+test("document failures stay near their action and ignore responses after switching applications", () => {
+  const open = page.slice(page.indexOf("async function openApplication("), page.indexOf("async function loadReleaseChecklist("));
+  assert.match(open, /setDocumentActionError\(null\)/);
+  assert.match(open, /setPackNotice\(""\)/);
+  const action = page.slice(page.indexOf("function beginDocumentAction"), page.indexOf("function saveKey"));
+  assert.match(action, /setDocumentActionError\(null\)/);
+  assert.match(action, /saveContextRef.current !== saveContext/);
+  assert.match(action, /request !== actionSequence.current/);
+  assert.match(action, /role="alert"/);
+  assert.doesNotMatch(action, /setPackNotice|setNotice\(message\)/);
+  for (const target of ['"checks"', '"pack"', "activeDocument.id", "document.id"]) {
+    assert.ok(page.includes("actionAlert(" + target + ")"));
+  }
+});
+
+test("all five document actions check failures before consuming successful responses", () => {
+  for (const name of ["reviewEditedDocument", "downloadDocument", "downloadPack", "runAtsVerification", "checkApplication"]) {
+    const start = page.indexOf("async function " + name + "(");
+    const fn = page.slice(start, page.indexOf("\n  }", start));
+    assert.match(fn, /beginDocumentAction\(/);
+    assert.match(fn, /await requireOk\(/);
+    assert.doesNotMatch(fn, /setPackNotice/);
+    if (name.startsWith("download")) assert.ok(fn.indexOf("response.blob()") > fn.indexOf("await requireOk("));
+  }
+});

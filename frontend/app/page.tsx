@@ -5,7 +5,8 @@ import { groupReviewFindings } from "./releaseWorkflow";
 
 import { saveResponse, type SaveResult } from "./saveResponse";
 import { requestGeneratedDocument } from "./generationRequest";
-import { creditStatus, diagnoseThenGenerate, GenerationPhase, generationWorkflowIsBusy, packCreditCost } from "./generationFlow";
+import { requireOk } from "./apiError";
+import { scrollToDiagnosis, creditStatus, diagnoseThenGenerate, GenerationPhase, generationWorkflowIsBusy, packCreditCost } from "./generationFlow";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { createClient, Session } from "@supabase/supabase-js";
 import {
@@ -171,6 +172,25 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
   const saveContext = `${saveUserRef.current}:${selectedApplication ?? "new"}:${applicationViewSequence.current}`;
   const saveContextRef = useRef(saveContext);
   saveContextRef.current = saveContext;
+
+  const [documentActionError, setDocumentActionError] = useState<{ target: number | "checks" | "pack"; message: string } | null>(null);
+  const actionSequence = useRef(0);
+
+  function beginDocumentAction(target: number | "checks" | "pack") {
+    const request = ++actionSequence.current;
+    setDocumentActionError(null);
+    return (message: string) => {
+      if (saveContextRef.current !== saveContext || request !== actionSequence.current) return;
+      setDocumentActionError({ target, message });
+      setNotice("");
+    };
+  }
+
+  function actionAlert(target: number | "checks" | "pack") {
+    return documentActionError?.target === target
+      ? <p className="requirementsError" role="alert">{documentActionError.message}</p>
+      : null;
+  }
 
   function saveKey(entry: string, application: number | null | "global" = "global") {
     return `${session?.user.id || "local"}:${entry}:${application ?? "new"}`;
@@ -964,6 +984,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
     saveContextRef.current = `${user}:${id}:${requestId}`;
     setSelectedApplication(id);
     setDocumentHistory([]);
+    setDocumentActionError(null);
     setPackNotice("");
     setResumeUpdateAvailable(false);
     setConfirmedApplication(null);
@@ -1051,16 +1072,18 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
   async function runAtsVerification() {
     const resume = latestDocuments.tailored_resume;
     if (!resume || releaseBusy !== "idle") return;
+    const reportError = beginDocumentAction("checks");
     setReleaseBusy("ats"); setNotice(`Verifying Resume #${resume.id} · ${submissionFormat.toUpperCase()} · ${exportTemplate}…`);
     await withBusyReset(async () => { try {
       const response = await authenticatedFetch(`${api}/documents/${resume.id}/ats-check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ format: submissionFormat, template: exportTemplate }) });
+      await requireOk(response, "Verification unavailable: ATS verification could not be completed.", estimatedCreditCost);
       const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || "Verification unavailable: ATS verification could not be completed.");
       setAtsResult(result); await loadReleaseChecklist();
       setNotice(result.ready ? "The selected Resume artifact passed ATS verification." : "The selected Resume artifact has blocking ATS issues.");
     } catch (error) {
+      if (saveContextRef.current !== saveContext) return;
       setReleaseChecklist(null); setAtsResult(null);
-      setNotice(error instanceof Error ? error.message : "Network error: ATS verification failed. Try again.");
+      reportError(error instanceof Error ? error.message : "Network error: ATS verification failed. Try again.");
     } }, () => setReleaseBusy("idle"));
   }
 
@@ -1068,6 +1091,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
     const resume = latestDocuments.tailored_resume;
     if (!selectedApplication || !resume || releaseBusy !== "idle") return;
     if (draftSaveState === "dirty" || draftSaveState === "saving") return setNotice("Save your document changes before checking the application.");
+    const reportError = beginDocumentAction("checks");
     setReleaseBusy("pack"); setNotice("Checking your application…"); setQualityResult(null);
     try {
       const finalResponse = await authenticatedFetch(`${api}/applications/${selectedApplication}/quality-check`);
@@ -1083,13 +1107,13 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
       if (packResult.blocks_release) { await loadReleaseChecklist(); return setNotice("The document consistency check found an issue. View check details, correct it and try again."); }
 
       const atsResponse = await authenticatedFetch(`${api}/documents/${resume.id}/ats-check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ format: submissionFormat, template: exportTemplate }) });
+      await requireOk(atsResponse, "The Resume compatibility check could not be completed.", estimatedCreditCost);
       const ats = await atsResponse.json();
-      if (!atsResponse.ok) throw new Error(typeof ats.detail === "string" ? ats.detail : ats.detail?.message || "The Resume compatibility check could not be completed.");
       setAtsResult(ats);
       const checklist = await loadReleaseChecklist();
       setNotice(ats.ready && checklist?.ready ? "Your application is ready to apply." : "Your Resume compatibility check needs attention. View check details before applying.");
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Application checks could not be completed. Try again.");
+      reportError(error instanceof Error ? error.message : "Application checks could not be completed. Try again.");
     } finally {
       setReleaseBusy("idle");
     }
@@ -1098,6 +1122,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
   async function generateReadyPack() {
     if (!selectedApplication || !resumes.length) return;
     const showPackNotice = (message: string) => {
+      if (saveContextRef.current !== saveContext) return;
       setNotice(message);
       setPackNotice(message);
     };
@@ -1173,10 +1198,12 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
 
   async function generatePack() {
     if (!selectedApplication || !resumes.length || generationCreditBlocked || generationWorkflowIsBusy(generationPhase, busy, decisionBusy)) return;
+    const isCurrent = () => saveContextRef.current === saveContext;
     try {
       const outcome = await diagnoseThenGenerate(async () => {
         const response = await authenticatedFetch(`${api}/applications/${selectedApplication}/decision`, { method: "POST" });
         const result = await response.json();
+        if (!isCurrent()) throw new Error("");
         if (!response.ok) {
           if (handleResumeSnapshotError(result)) throw new Error("");
           throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "Could not diagnose this application.");
@@ -1185,6 +1212,8 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
         setApplicationDecisionCurrent(true);
         return result as ApplicationDecision;
       }, generateReadyPack, setGenerationPhase);
+      if (!isCurrent()) return;
+      scrollToDiagnosis(outcome, isCurrent);
       if (!outcome.generated) {
         setPackNotice(outcome.decision.status === "blocked"
           ? "Generation stopped because the application diagnosis found a blocking issue. Review the diagnosis below."
@@ -1192,7 +1221,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not diagnose this application.";
-      if (message) setPackNotice(message);
+      if (message && isCurrent()) setPackNotice(message);
     }
   }
 
@@ -1270,16 +1299,17 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
 
   async function reviewEditedDocument() {
     if (!activeDocument || documentReviewState === "reviewing") return;
+    const reportError = beginDocumentAction(activeDocument.id);
     setDocumentReviewState("reviewing"); setNotice(`Re-reviewing edited ${labels[activeType]}…`);
     try {
       const response = await authenticatedFetch(`${api}/documents/${activeDocument.id}/review`, { method: "POST" });
+      await requireOk(response, "Provider unavailable: the edited document could not be reviewed.", estimatedCreditCost);
       const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || "Provider unavailable: the edited document could not be reviewed.");
       setDocuments((current) => current.map((document) => document.id === result.id ? result : document));
       setNotice(JSON.parse(result.reviewer_json || "{}").status === "pass" ? "Edited document review passed. Run Final Check next." : "The edited document review found issues. Review them before Final Check.");
       await loadReleaseChecklist();
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Provider unavailable: the edited document could not be reviewed.");
+      reportError(error instanceof Error ? error.message : "Provider unavailable: the edited document could not be reviewed.");
     } finally { setDocumentReviewState("idle"); }
   }
 
@@ -1506,26 +1536,36 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
 
   async function downloadDocument(format: "docx" | "pdf", draftDocument = activeDocument) {
     if (!draftDocument) return;
-    const response = await authenticatedFetch(`${api}/documents/${draftDocument.id}/export?format=${format}&template=${exportTemplate}`);
-    if (!response.ok) return setNotice("Could not download this document.");
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${labels[draftDocument.document_type] || "Document"}_Draft_v${draftDocument.id}.${format}`;
-    link.click();
-    URL.revokeObjectURL(url);
+    const reportError = beginDocumentAction(draftDocument.id);
+    try {
+      const response = await authenticatedFetch(`${api}/documents/${draftDocument.id}/export?format=${format}&template=${exportTemplate}`);
+      await requireOk(response, "Could not download this document.", estimatedCreditCost);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${labels[draftDocument.document_type] || "Document"}_Draft_v${draftDocument.id}.${format}`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      reportError(error instanceof Error ? error.message : "Could not download this document.");
+    }
   }
 
   async function downloadPack(format: "docx" | "pdf") {
     if (!selectedApplication) return;
-    const response = await authenticatedFetch(`${api}/applications/${selectedApplication}/export-pack?format=${format}&template=${exportTemplate}`);
-    if (!response.ok) return setNotice("Could not download the application pack.");
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `Application_Pack_${format.toUpperCase()}.zip`;
-    link.click();
-    URL.revokeObjectURL(url);
+    const reportError = beginDocumentAction("pack");
+    try {
+      const response = await authenticatedFetch(`${api}/applications/${selectedApplication}/export-pack?format=${format}&template=${exportTemplate}`);
+      await requireOk(response, "Could not download the application pack.", estimatedCreditCost);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `Application_Pack_${format.toUpperCase()}.zip`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      reportError(error instanceof Error ? error.message : "Could not download the application pack.");
+    }
   }
 
   const selected = applications.find((application) => application.id === selectedApplication);
@@ -1825,7 +1865,6 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                 </details>
               </details>
               <p className="helper"><strong>Steps:</strong> Add Job → Choose Documents → Generate → Review &amp; Edit → Check Application → Download &amp; Apply.</p>
-              {packNotice && <p className="notice applicationNotice" role="status" aria-live="polite">{packNotice}</p>}
               {resumeUpdateAvailable && <button type="button" onClick={() => saveApplicationResume(true)}>Update to latest Master Resume</button>}
               <div className={confirmedApplication === selected.id ? "confirmCard confirmed" : "confirmCard"}>
                 <div><strong>Check application details</strong><p>Applicant name for every document: {profile ? `${profile.first_name} ${profile.last_name}` : "No saved profile"}<br />Position: {selected.position_title}<br />Organisation: {selected.company}<br />Phone: {profile?.phone || "No saved profile"}<br />Email: {profile?.email || "No saved profile"}<br />Work rights: {profile?.work_rights.replaceAll("_", " ") || "Not confirmed"}<br />Availability: {({not_specified: "Do not state in documents", immediate: "Available immediately", two_weeks: "Two weeks’ notice", one_month: "One month’s notice", negotiable: "Start date negotiable"} as Record<string, string>)[profile?.availability_notice || "not_specified"]}</p>
@@ -1876,6 +1915,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                     <button type="button" disabled={generationWorkflowBusy || generationCreditBlocked || !canGenerate(Boolean(selected.job_description.trim()), resumes.length > 0)} title={generationCreditBlocked ? "Add credits before generating." : !selected.job_description.trim() ? "Add a job description before generating." : !resumes.length ? "Upload a Resume before generating." : ""} onClick={generatePack}>{generationPhase === "diagnosing" ? "Diagnosing…" : generationPhase === "generating" || busy ? "Generating documents…" : generationLabel}</button>
                   </div>
                 </>}
+                {packNotice && <p className="notice applicationNotice" role="status" aria-live="polite">{packNotice}</p>}
               </section>
               {generationFailure && <section className="requirementsError generationFailure" role="alert"><strong>{labels[generationFailure.documentType]} was not created</strong><p>{generationFailure.message}</p><button type="button" onClick={retryFailedDocument} disabled={busy || generationCreditBlocked}>{busy ? "Retrying…" : `Retry ${labels[generationFailure.documentType]}`}</button></section>}
               <details className="sourcesCard" aria-live="polite" open={sourcesLoadState === "error" || applicationSourcesOpen(sources)}>
@@ -1892,7 +1932,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                 })}</div>}
                 {sourcesLoadState === "success" && sourcesError && <p className="requirementsError" role="alert">{sourcesError}</p>}
               </details>
-              <section className={`requirementsCard ${applicationDecision?.status || "loading"}`} aria-live="polite">
+              <section id="application-diagnosis" className={`requirementsCard ${applicationDecision?.status || "loading"}`} aria-live="polite">
                 <div className="requirementsHeading"><div><strong>Application diagnosis</strong><small>Evidence coverage and application risks checked before generation.</small></div>{applicationDecision && <span className="requirementsStatus">{decisionLabel(applicationDecision.application_recommendation)}</span>}</div>
                 {!applicationDecision ? <><p className="helper">Generation starts by checking this application. You can also run the check now.</p><button type="button" onClick={diagnoseApplication} disabled={generationWorkflowBusy || !resumes.length}>{decisionBusy ? "Checking…" : "Check application"}</button></> : <>
                   {!applicationDecisionCurrent && <div className="requirementsWarnings"><strong>Based on changed job details</strong><p>Run the check again before relying on this diagnosis.</p></div>}
@@ -1921,11 +1961,12 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   {atsResult && !atsResult.ready && atsResult.checks.some(item => item.blocking && item.state !== "pass") && <div className="requirementsError"><strong>ATS blockers</strong><ul>{atsResult.checks.filter((item) => item.blocking && item.state !== "pass").map((item) => <li key={item.code}>{item.message}</li>)}</ul></div>}
                   {releaseChecklist.warnings.length > 0 && <details className="requirementsWarnings"><summary>Advisory warnings ({releaseChecklist.warnings.length})</summary><ul>{releaseChecklist.warnings.map((warning, index) => <li key={`${warning.code}-${index}`}>{warning.message}</li>)}</ul></details>}
                 </section>}
+                {actionAlert("checks")}
                 {activeReviewer && <section className="reviewerResult"><strong>{draftSaveState !== "saved" ? `${labels[activeType]} awaits a check after edits are saved` : ["pending", "provider_failed"].includes(activeReviewer.status) || (activeReviewer.status === "fail" && !(activeReviewer.results || []).some(row => row.issues?.length)) ? `${labels[activeType]} check incomplete` : groupReviewFindings(activeReviewFindings).error.length ? `${labels[activeType]} needs corrections` : groupReviewFindings(activeReviewFindings).warning.length ? `${labels[activeType]} needs verification` : `${labels[activeType]} review complete`}</strong>{(activeReviewer.factual_status || activeReviewer.quality_status) && <p>Factual check: <b>{activeReviewer.factual_status || "pending"}</b> · Writing quality: <b>{activeReviewer.quality_status || "pending"}</b></p>}{["pending", "provider_failed"].includes(activeReviewer.status) && <p>The draft is saved. Retry its automatic review before continuing.</p>}<ReviewFindings findings={activeReviewFindings} /></section>}
                 {activeType === "selection_criteria" && selectionPlan.length > 0 && <div className="criteriaReviewPanel"><div><strong>Selection Criteria evidence check</strong><p className="helper">Strong is ready for normal review. Transferable and Weak responses require your explicit confirmation.</p></div>{selectionPlan.map((item) => { const review = reviewerByCriteria[item.criteria_id]; const needsConfirmation = item.evidence_status !== "strong"; return <article className={`criterionReviewCard ${item.evidence_status}`} key={item.criteria_id}><div className="criterionReviewHeading"><span className="criterionStatus">{item.evidence_status === "strong" ? "Strong" : item.evidence_status === "transferable" ? "Transferable" : "Weak"}</span><span className={review?.status === "pass" ? "reviewStatus pass" : "reviewStatus fail"}>{review?.status === "pass" ? "Reviewer passed" : "Needs review"}</span></div><strong>{item.criteria_text}</strong><small>Target: {item.allocated_word_limit} words · {item.match_type} match · {item.coverage} coverage</small><div className="criterionSources"><small>Evidence sources</small>{item.matched_evidence.length ? <ul>{item.matched_evidence.map((evidenceId) => <li key={evidenceId}><code>{evidenceId}</code> {ckbById[evidenceId]?.source_section || "Uploaded Master CV"}</li>)}</ul> : <p>No direct evidence matched. Check this response carefully.</p>}</div>{review?.issues?.length > 0 && <ul className="criterionIssues">{review.issues.map((issue: { type: string; description: string }) => <li key={issue.type}>{issue.description}</li>)}</ul>}{needsConfirmation && <label className="criterionConfirmation"><input type="checkbox" checked={confirmedSelectionCriteria.includes(item.criteria_id)} onChange={(event) => setCriterionConfirmation(item.criteria_id, event.target.checked)} /> I reviewed this {item.evidence_status} response and confirm it is truthful.</label>}</article>; })}</div>}
                 <nav className="tabs">{requiredPackTypes.map((type) => <button key={type} className={activeType === type ? "activeTab" : "tab"} onClick={() => setActiveType(type)} disabled={!latestDocuments[type]}>{labels[type]}{latestDocuments[type] ? " ✓" : ""}</button>)}</nav>
                 <div className="templatePicker"><div><strong>Selected Resume submission artifact</strong><small>Changing format or style requires ATS verification for the new artifact.</small></div><select aria-label="Submission format" value={submissionFormat} onChange={(event) => { const value = event.target.value as "docx" | "pdf"; setSubmissionFormat(value); setAtsResult(null); void loadReleaseChecklist(selectedApplication, value, exportTemplate); }}><option value="docx">DOCX</option><option value="pdf">PDF</option></select><select aria-label="Export style" value={exportTemplate} onChange={(event) => { const value = event.target.value as "classic" | "modern" | "traditional" | "career_modern"; setExportTemplate(value); setAtsResult(null); void loadReleaseChecklist(selectedApplication, submissionFormat, value); }}><option value="classic">Classic — Calibri</option><option value="modern">Modern — Arial</option><option value="traditional">Traditional — Georgia</option><option value="career_modern">Career Modern — Arial</option></select></div>
-                {activeDocument && <div className="editor">{activeDocument.quality_state === "outdated" && <p className="requirementsWarnings"><strong>Generated from an outdated Master Resume — regenerate before applying</strong></p>}<p className="helper"><strong>Latest generated:</strong> {new Date(activeDocument.created_at).toLocaleString()} · Document #{activeDocument.id}</p>{activeEvidence.length > 0 && <details className="evidenceTrace"><summary>View evidence and check details</summary><ul>{activeEvidence.map((item) => <li key={item.id}><code>{item.id}</code> {item.label}</li>)}</ul></details>}<textarea aria-label={labels[activeType]} value={draftText} onChange={(event) => { setDraftText(event.target.value); setDraftSaveState("dirty"); }} rows={24} /><div className="saveStatus" data-state={draftSaveState}>{draftSaveState === "dirty" ? "Unsaved changes" : draftSaveState === "saving" ? "Saving…" : draftSaveState === "error" ? "Save failed — try again" : "All changes saved ✓"}</div><div className="editorActions"><button className="secondary" onClick={() => navigator.clipboard.writeText(draftText)}>Copy</button><button className={`saveEdits ${draftSaveState}`} onClick={saveDraft} disabled={draftSaveState === "saving" || draftSaveState === "saved"}>{draftSaveState === "saving" ? "Saving…" : draftSaveState === "saved" ? "Saved ✓" : "Save edits"}</button>{(!activeReviewer || activeReviewer.status === "provider_failed" || activeReviewer.status === "pending" || activeReviewer.status === "fail") && draftSaveState === "saved" && <button type="button" onClick={reviewEditedDocument} disabled={documentReviewState === "reviewing"}>{documentReviewState === "reviewing" ? "Reviewing…" : activeReviewer?.status === "provider_failed" ? `Retry ${labels[activeType]} review` : activeReviewer?.status === "fail" ? "Re-run document review" : "Review edited document"}</button>}<button className="secondary" onClick={() => downloadDocument("docx")}>Draft DOCX</button><button className="secondary" onClick={() => downloadDocument("pdf")}>Draft PDF</button><button className="secondary" onClick={downloadTrace}>Audit trace</button>{packReady && <><button className="secondary" onClick={() => downloadPack("docx")}>Draft pack DOCX</button><button className="secondary" onClick={() => downloadPack("pdf")}>Draft pack PDF</button><button onClick={reviewAndApply} disabled={!releaseChecklist?.ready} title={!releaseChecklist?.ready ? "Check your application before applying." : ""}>Download &amp; Apply</button><button className="secondary" onClick={markApplied} disabled={selected.status !== "ready_to_apply"}>{selected.status === "applied" ? "Applied ✓" : "Mark as Applied"}</button></>}</div>{qualityResult && <section className="qualityResult"><strong>{qualityResult.ready ? "Application content checks complete" : "Application checks need attention"}</strong><ReviewFindings findings={qualityResult.issues} />{!qualityResult.issues.length && <p>{qualityResult.ready ? "No issues found." : "Checks are incomplete. Retry the application checks."}</p>}</section>}</div>}
+                {activeDocument && <div className="editor">{activeDocument.quality_state === "outdated" && <p className="requirementsWarnings"><strong>Generated from an outdated Master Resume — regenerate before applying</strong></p>}<p className="helper"><strong>Latest generated:</strong> {new Date(activeDocument.created_at).toLocaleString()} · Document #{activeDocument.id}</p>{activeEvidence.length > 0 && <details className="evidenceTrace"><summary>View evidence and check details</summary><ul>{activeEvidence.map((item) => <li key={item.id}><code>{item.id}</code> {item.label}</li>)}</ul></details>}<textarea aria-label={labels[activeType]} value={draftText} onChange={(event) => { setDraftText(event.target.value); setDraftSaveState("dirty"); }} rows={24} /><div className="saveStatus" data-state={draftSaveState}>{draftSaveState === "dirty" ? "Unsaved changes" : draftSaveState === "saving" ? "Saving…" : draftSaveState === "error" ? "Save failed — try again" : "All changes saved ✓"}</div><div className="editorActions"><button className="secondary" onClick={() => navigator.clipboard.writeText(draftText)}>Copy</button><button className={`saveEdits ${draftSaveState}`} onClick={saveDraft} disabled={draftSaveState === "saving" || draftSaveState === "saved"}>{draftSaveState === "saving" ? "Saving…" : draftSaveState === "saved" ? "Saved ✓" : "Save edits"}</button>{(!activeReviewer || activeReviewer.status === "provider_failed" || activeReviewer.status === "pending" || activeReviewer.status === "fail") && draftSaveState === "saved" && <button type="button" onClick={reviewEditedDocument} disabled={documentReviewState === "reviewing"}>{documentReviewState === "reviewing" ? "Reviewing…" : activeReviewer?.status === "provider_failed" ? `Retry ${labels[activeType]} review` : activeReviewer?.status === "fail" ? "Re-run document review" : "Review edited document"}</button>}<button className="secondary" onClick={() => downloadDocument("docx")}>Draft DOCX</button><button className="secondary" onClick={() => downloadDocument("pdf")}>Draft PDF</button><button className="secondary" onClick={downloadTrace}>Audit trace</button>{packReady && <><button className="secondary" onClick={() => downloadPack("docx")}>Draft pack DOCX</button><button className="secondary" onClick={() => downloadPack("pdf")}>Draft pack PDF</button><button onClick={reviewAndApply} disabled={!releaseChecklist?.ready} title={!releaseChecklist?.ready ? "Check your application before applying." : ""}>Download &amp; Apply</button><button className="secondary" onClick={markApplied} disabled={selected.status !== "ready_to_apply"}>{selected.status === "applied" ? "Applied ✓" : "Mark as Applied"}</button></>}</div>{actionAlert(activeDocument.id)}{actionAlert("pack")}{qualityResult && <section className="qualityResult"><strong>{qualityResult.ready ? "Application content checks complete" : "Application checks need attention"}</strong><ReviewFindings findings={qualityResult.issues} />{!qualityResult.issues.length && <p>{qualityResult.ready ? "No issues found." : "Checks are incomplete. Retry the application checks."}</p>}</section>}</div>}
               </> : <div className="emptyState"><strong>Your required application documents will appear here.</strong><p>A standalone Selection Criteria document is created only when the confirmed employer requirements request one.</p></div>}
               <details className="jobEditPanel documentHistory" onToggle={async (event) => {
                 if (event.currentTarget.open) {
@@ -1939,6 +1980,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   <pre style={{whiteSpace: "pre-wrap"}}>{document.content}</pre>
                   <button type="button" onClick={() => downloadDocument("docx", document)}>Download draft DOCX</button>
                   <button type="button" onClick={() => downloadDocument("pdf", document)}>Download draft PDF</button>
+                  {actionAlert(document.id)}
                 </details>)}
               </details>
             </> : <div className="emptyState"><strong>Select a saved job.</strong><p>Then generate the complete application pack in one click.</p></div>}

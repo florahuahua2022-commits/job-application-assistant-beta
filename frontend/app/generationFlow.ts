@@ -33,3 +33,18 @@ export async function diagnoseThenGenerate<TDecision extends { status: Diagnosis
     setPhase("idle");
   }
 }
+
+export function scrollToDiagnosis(
+  outcome: { generated: boolean; decision: { status: DiagnosisStatus } },
+  isCurrent: () => boolean,
+  browser: Window = window,
+) {
+  if (outcome.generated || !["blocked", "needs_confirmation"].includes(outcome.decision.status)) return;
+  browser.requestAnimationFrame(() => {
+    if (!isCurrent()) return;
+    const reduced = browser.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    browser.document.getElementById("application-diagnosis")?.scrollIntoView({
+      behavior: reduced ? "instant" : "smooth", block: "start",
+    });
+  });
+}
