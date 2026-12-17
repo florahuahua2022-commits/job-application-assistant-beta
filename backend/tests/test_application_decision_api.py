@@ -14,6 +14,55 @@ from app.job_model import build_job_model
 from app.models import JobApplication
 
 
+MANPOWER_JD = """Project Administrator
+Manpower
+View all jobs
+Perth WA (Hybrid)
+Administrative Assistants (Administration & Office Support)
+Contract/Temp
+$40 - $43 p.h.
+Posted 11d ago
+Medium application volume
+Project Administrator Opportunity
+Are you a highly organised administrator who thrives on process, compliance and keeping things running smoothly behind the scenes?
+We're currently seeking a Project Administrator to join our clients growing team undergoing significant transformation and expansion. This is a fantastic opportunity for someone who enjoys working in a structured, process-driven environment and wants to build their career within recruitment operations, compliance, and workforce administration.
+This role would suit candidates from a Recruitment Coordination, Project Administration, Talent Acquisition, HR Administration, Workforce Planning, Compliance, or People & Culture background.
+The Opportunity
+As a key member of the team, you'll play an important role in supporting recruitment and workforce processes, ensuring compliance standards are met, documentation is maintained, and stakeholders receive a seamless experience throughout the hiring lifecycle.
+Key Responsibilities
+✅ Manage recruitment administration processes from vacancy creation through to onboarding
+✅ Coordinate end-to-end candidate compliance and onboarding activities
+✅ Support contracts, employment documentation and workforce administration
+✅ Maintain data integrity across recruitment and HR systems
+✅ Manage workflow processes and ensure recruitment activities progress efficiently
+✅ Liaise with candidates, hiring managers and internal stakeholders
+✅ Assist with process improvement initiatives and maintain procedural documentation
+✅ Monitor and maintain accurate records to ensure compliance requirements are consistently met
+About You
+You'll be someone who enjoys administration, thrives on process, and takes pride in delivering accurate, high-quality work.
+Ideally, you'll bring:
+Experience within Recruitment, Talent Acquisition, HR, Compliance or Administration
+Exposure to onboarding, contracts management or end-to-end compliance processes
+Strong attention to detail and organisational skills
+Excellent communication and stakeholder management capability
+Confidence working across multiple systems and databases
+A proactive mindset with strong problem-solving ability
+A genuine willingness to learn, grow and develop alongside an evolving team
+Why Apply?
+⭐ Join a business during an exciting period of transformation and growth
+⭐ Develop your experience across recruitment, HR and compliance functions
+⭐ Work within a collaborative and supportive team environment
+⭐ Opportunity to make a genuine impact and contribute to process improvement initiatives
+If you're looking for a role where you can combine administration, compliance, stakeholder engagement and process improvement while developing your career in a growing function, we'd love to hear from you.
+📩 Apply now or contact Aoife Kavanagh at ManpowerGroup for a confidential discussion.
+Aoife kavanagh
+Recruitment Consultant
+ManpowerGroup is committed to being a Diversity Confident Recruiter and encourages applications from people from a diverse range of backgrounds, including people with a disability. Please indicate your preferred method of communication in your resume and please let us know if you require any reasonable adjustments should you be contacted for an interview.
+Aboriginal and Torres Strait Islander people are encouraged to apply.
+By submitting your resume and other personal information with this application you are consenting to this information being collected in line with our privacy policy. Follow the link to learn more - www.manpowergroup.com.au/privacy-policy
+State: QLD, licensee/s Manpower Services (Australia) Pty Ltd, LHL-02026-D5L4Q. State: QLD, licensee/s Experis Pty Ltd, LHL-02014-Y5F6D. State: SA, licensee/s Manpower Services (Australia) Pty Ltd, LHS 288856"""
+
+
 class ApplicationDecisionApiTests(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
@@ -53,6 +102,87 @@ class ApplicationDecisionApiTests(unittest.TestCase):
             "criteria_id": item["criteria_id"], "matched_evidence": [],
             "match_type": "insufficient", "coverage": "weak", "reasoning": "No support.",
         } for item in model["criteria"]], "unused_evidence": []}
+
+    def create_ad(self, text):
+        response = self.client.post("/applications", json={
+            "company": "Manpower", "position_title": "Project Administrator", "job_description": text,
+        })
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def diagnose(self, app_id):
+        with patch("app.main.match_evidence_batch", side_effect=self.no_match):
+            response = self.client.post(f"/applications/{app_id}/decision")
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_private_ad_defaults_on_create_and_edit(self):
+        created = self.create_ad(MANPOWER_JD)
+        edited = self.client.patch(f"/applications/{created['id']}", json={"job_description": MANPOWER_JD + "\nHybrid role."})
+        self.assertEqual(edited.status_code, 200)
+        for item in (created, edited.json()):
+            req = json.loads(item["application_requirements_json"])
+            self.assertEqual(req["completeness"], "complete")
+            self.assertEqual({k: v["requirement"] for k, v in req["documents"].items()},
+                             {"resume": "required", "cover_letter": "required", "selection_criteria": "not_required"})
+        decision = self.diagnose(created["id"])
+        self.assertEqual(decision["status"], "ready")
+        self.assertTrue(decision["requirements"])
+        self.assertEqual({r["importance"] for r in decision["requirements"]}, {"unknown"})
+
+    def test_ad_boilerplate_is_not_an_attachment_or_criteria_request(self):
+        for phrase in ("privacy policy", "reasonable adjustments", "licensee/s", "compliance requirements"):
+            with self.subTest(phrase=phrase):
+                line = next(line for line in MANPOWER_JD.splitlines() if phrase in line)
+                item = self.create_ad("Manage recruitment administration.\n" + line)
+                req = json.loads(item["application_requirements_json"])
+                self.assertEqual(req["completeness"], "complete")
+                self.assertEqual(req["documents"]["selection_criteria"]["requirement"], "not_required")
+                self.assertEqual(req["additional_documents"], [])
+                self.assertEqual(req["documents"]["selection_criteria"]["criteria_references"], [])
+
+    def test_unknown_choices_are_correctable_without_attachments(self):
+        created = self.create_ad("Manage recruitment administration.")
+        app_id = created["id"]
+        req = json.loads(created["application_requirements_json"])
+        sc = req["documents"]["selection_criteria"]
+        sc.update(requirement="unknown", format="unknown", basis="unknown")
+        with Session(self.engine) as session:
+            session.get(JobApplication, app_id).application_requirements_json = json.dumps(req)
+            session.commit()
+        decision = self.diagnose(app_id)
+        self.assertEqual(decision["status"], "needs_confirmation")
+        issue = decision["blocking_issues"][0]
+        self.assertEqual(issue["code"], "document_requirements_unknown")
+        self.assertEqual(issue["message"], "The advertisement does not clearly specify which application documents are required. Confirm your document choices below before generating.")
+        sc.update(requirement="not_required", format="not_applicable", basis="user_confirmed")
+        response = self.client.patch(f"/applications/{app_id}/application-requirements",
+                                     json={"action": "correct", "documents": req["documents"]})
+        self.assertEqual(response.json()["requirements"]["documents"]["selection_criteria"], sc)
+        self.assertEqual(self.diagnose(app_id)["status"], "ready")
+        edited = self.client.patch(f"/applications/{app_id}", json={"job_description": "Coordinate daily recruitment activities."})
+        self.assertEqual(json.loads(edited.json()["application_requirements_json"])["documents"]["selection_criteria"], sc)
+
+    def test_missing_external_sources_take_precedence_over_unknown_documents(self):
+        for text in ("See attached JDF.", "Refer to the application pack.", "Address Criteria 1-5."):
+            with self.subTest(text=text):
+                created = self.create_ad("Manage recruitment administration. " + text)
+                req = json.loads(created["application_requirements_json"])
+                self.assertEqual(req["completeness"], "incomplete")
+                self.assertEqual(req["documents"]["cover_letter"]["requirement"], "unknown")
+                issue = self.diagnose(created["id"])["blocking_issues"][0]
+                self.assertEqual(issue["code"], "employer_requirements_incomplete")
+                self.assertIn("referenced JDF", issue["message"])
+
+    def test_employer_choices_survive_creation_and_edit(self):
+        text = "Submit a separate selection criteria statement. Do not submit a cover letter."
+        created = self.create_ad(text)
+        edited = self.client.patch(f"/applications/{created['id']}", json={"job_description": "A separate selection criteria statement is required. No cover letter is required."})
+        for item in (created, edited.json()):
+            docs = json.loads(item["application_requirements_json"])["documents"]
+            for name, requirement in (("selection_criteria", "required"), ("cover_letter", "not_required")):
+                self.assertEqual(docs[name]["requirement"], requirement)
+                self.assertEqual(docs[name]["basis"], "employer_explicit")
 
     def test_diagnose_confirm_and_re_evaluate_with_provenance(self):
         application = self.create_application()

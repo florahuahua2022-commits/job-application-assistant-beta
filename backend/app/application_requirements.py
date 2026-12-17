@@ -87,6 +87,9 @@ def parse_criteria_references(text: str) -> list[str]:
     result: list[str] = []
     pattern = r"(?i)\b(?:selection\s+)?criter(?:ion|ia)\s+((?:\d+\s*(?:(?:,|&|and|to|[-–—])\s*)?)+)"
     for match in re.finditer(pattern, text):
+        # A heading followed by a numbered list supplies criteria, not a reference to a missing file.
+        if re.match(r"(?i)(?:selection\s+)?criteria[ \t]*\r?\n\s*\d+[.)]\s", text[match.start():]):
+            continue
         value = match.group(1)
         for start, end in re.findall(r"(\d+)\s*(?:-|–|—|to)\s*(\d+)", value, re.IGNORECASE):
             for number in range(int(start), int(end) + 1):
@@ -139,6 +142,8 @@ def parse_application_requirements(source_text: str) -> dict[str, Any]:
                 documents["cover_letter"].update(requirement="optional", format="standalone", basis="employer_explicit")
         embedded = cover and criteria and _matches(sentence, r"(?:address|respond|responses?|include).{0,100}(?:in|within|through).{0,30}cover(?:ing)? letter|cover(?:ing)? letter.{0,100}(?:address|respond|criteria|requirements)")
         standalone = criteria and not cover and submit and _matches(sentence, r"\b(?:separate|standalone|statement|document|responses?|attachment|attach|submit|provide)\b")
+        if not cover and _matches(sentence, r"\b(?:separate|standalone) (?:response to (?:the )?)?selection criteria\b.*\brequired\b"):
+            standalone = True
         if embedded:
             documents["cover_letter"].update(requirement="required", format="standalone", basis="employer_explicit")
             documents["selection_criteria"].update(requirement="not_required", format="embedded_in_cover_letter", basis="employer_explicit")
@@ -179,6 +184,40 @@ def parse_application_requirements(source_text: str) -> dict[str, Any]:
     if all(documents[name]["requirement"] == "unknown" for name in ("cover_letter", "selection_criteria")):
         result["warnings"].append("Submission document requirements could not be determined from the supplied text.")
     return result
+
+
+def apply_document_defaults(model: dict, previous: dict | None = None) -> dict:
+    """Fill silent document choices only after external sources have been resolved."""
+    previous = previous or {}
+    complete = model.get("completeness") == "complete"
+    for name, document in model["documents"].items():
+        old = previous.get("documents", {}).get(name, {})
+        confirmed = old.get("basis") == "user_confirmed" or previous.get("review_status") == "confirmed"
+        if document.get("basis") == "employer_explicit":
+            continue
+        if confirmed and old.get("requirement") in {"required", "optional", "not_required"}:
+            document.update(requirement=old["requirement"], format=old["format"], basis="user_confirmed")
+            if document["limit"] is None:
+                document["limit"] = old.get("limit")
+        elif not complete and name == "selection_criteria" and document["basis"] == "product_default":
+            document.update(requirement="unknown", format="unknown", basis="unknown")
+        elif complete and document["requirement"] == "unknown":
+            if name == "selection_criteria":
+                document.update(requirement="not_required", format="not_applicable", basis="product_default")
+            else:
+                document.update(requirement="required", format="standalone", basis="product_default")
+    if complete and not material_requirements_unknown(model):
+        model["review_status"] = "user_overridden"
+        _clear_unknown_document_warnings(model)
+    return model
+
+
+def _clear_unknown_document_warnings(model: dict) -> None:
+    model["warnings"] = [
+        warning for warning in model.get("warnings") or []
+        if warning != "Submission document requirements could not be determined from the supplied text."
+        and "requirements remain unknown" not in warning.lower()
+    ]
 
 
 def validate_application_requirements(model: dict[str, Any]) -> list[str]:
@@ -299,11 +338,7 @@ def correct_application_requirements(
     corrected["additional_documents"] = list(additional_documents)
     corrected["review_status"] = "user_overridden"
     if not material_requirements_unknown(corrected):
-        corrected["warnings"] = [
-            warning for warning in corrected.get("warnings") or []
-            if warning != "Submission document requirements could not be determined from the supplied text."
-            and "requirements remain unknown" not in warning.lower()
-        ]
+        _clear_unknown_document_warnings(corrected)
     errors = validate_application_requirements(corrected)
     if errors:
         raise ValueError(errors[0])

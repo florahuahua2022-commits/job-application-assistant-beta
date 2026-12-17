@@ -414,7 +414,8 @@ class SubmissionRecordTests(unittest.TestCase):
             self.assertEqual(requirements["documents"][name]["requirement"], "required")
             self.assertEqual(requirements["documents"][name]["format"], "standalone")
         self.assertEqual(requirements["documents"]["selection_criteria"]["requirement"], "not_required")
-        self.assertEqual(requirements["documents"]["selection_criteria"]["format"], "not_applicable")
+        self.assertEqual(requirements["documents"]["selection_criteria"]["format"], "embedded_in_cover_letter")
+        self.assertEqual(requirements["documents"]["selection_criteria"]["basis"], "employer_explicit")
 
     def test_parse_ad_response_serialises_application_requirements_without_routing(self):
         raw_text = """Position title: Project Officer
@@ -544,7 +545,7 @@ This role coordinates projects, prepares reports and supports public-sector stak
         self.assertEqual(retained["review_status"], "user_overridden")
         self.assertEqual(retained["documents"]["resume"]["requirement"], "optional")
 
-    def test_material_job_description_or_selection_criteria_change_requires_confirmation(self):
+    def test_material_job_description_or_selection_criteria_change_reapplies_defaults(self):
         for changed_payload in (
             {"job_description": "Coordinate projects and prepare cabinet submissions."},
             {"selection_criteria": "Submit a separate response to the selection criteria."},
@@ -560,7 +561,9 @@ This role coordinates projects, prepares reports and supports public-sector stak
 
             self.assertEqual(response.status_code, 200)
             reparsed = json.loads(response.json()["application_requirements_json"])
-            self.assertEqual(reparsed["review_status"], "needs_confirmation")
+            self.assertEqual(reparsed["review_status"], "user_overridden")
+            self.assertEqual(reparsed["documents"]["selection_criteria"]["requirement"],
+                             "required" if "selection_criteria" in changed_payload else "not_required")
             self.assertEqual(reparsed["source"], "deterministic_parser")
 
     def test_legacy_requirements_get_and_confirm_preserve_legacy_source(self):

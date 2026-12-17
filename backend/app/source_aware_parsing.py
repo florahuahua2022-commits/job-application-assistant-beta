@@ -29,6 +29,8 @@ def _numbered_criteria(text: str) -> dict[str, str]:
 def _merge_requirements(base: dict, extra: dict) -> None:
     for name, document in extra["documents"].items():
         target = base["documents"][name]
+        if document.get("basis") == "product_default" and target.get("basis") == "employer_explicit":
+            continue
         if document["requirement"] != "unknown":
             target["requirement"] = document["requirement"]
             target["basis"] = document.get("basis", "employer_explicit")
@@ -76,6 +78,10 @@ def build_source_aware_models(application, sources: list) -> tuple[dict, dict]:
         requirements["documents"]["selection_criteria"]["criteria_count"] = len(resolved)
     missing = [reference for reference in references if reference not in criteria_by_reference]
     unresolved_jdf = [source for source in semantic if _value(source, "source_type") == "job_description_attachment" and source not in usable]
+    if any(_value(source, "source_type") == "application_instruction_attachment" and source not in usable
+           for source in semantic):
+        requirements["warnings"].append("Application instructions have not been completely extracted.")
+        requirements["completeness"] = "incomplete"
     if missing or (references and not jdf_sources):
         detail = f" criteria {', '.join(missing or references)}" if references else ""
         requirements["warnings"].append(f"The referenced JDF{detail} could not be resolved from a completely extracted source.")

@@ -165,6 +165,22 @@ class SourceAwareIntegrationTests(unittest.TestCase):
     def get_application(self, application_id):
         return next(item for item in self.client.get("/applications").json() if item["id"] == application_id)
 
+    def test_upload_preserves_explicit_user_choice_and_defaults_remaining_silent_document(self):
+        created = self.create_application("Manage projects. See attached JDF.")
+        path = f"/applications/{created['id']}"
+        docs = json.loads(created["application_requirements_json"])["documents"]
+        docs["cover_letter"].update(requirement="not_required", format="not_applicable", basis="user_confirmed")
+        response = self.client.patch(path + "/application-requirements", json={"action": "correct", "documents": docs})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["requirements"]["completeness"], "incomplete")
+        sources = self.client.get(path + "/sources").json()
+        target = next(item for item in sources if item["source_type"] == "job_description_attachment")
+        self.assertEqual(self.upload_jdf(created["id"], target["source_id"], JDF).status_code, 200)
+        rebuilt = self.client.get(path + "/application-requirements").json()["requirements"]
+        self.assertEqual(rebuilt["completeness"], "complete")
+        self.assertEqual(rebuilt["documents"]["cover_letter"], docs["cover_letter"])
+        self.assertEqual(rebuilt["documents"]["selection_criteria"]["requirement"], "not_required")
+
     def test_manual_upload_rebuilds_models_and_invalidates_stale_derivatives(self):
         ad = "Submit a two page cover letter addressing criteria 1 and 2 in the attached JDF."
         created = self.create_application(ad)

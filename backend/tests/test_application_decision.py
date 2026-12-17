@@ -131,7 +131,7 @@ class ApplicationDecisionTests(unittest.TestCase):
         )
         stale = self.decide([], [], application_requirements=historical)
         self.assertEqual(stale["status"], "needs_confirmation")
-        self.assertEqual(stale["blocking_issues"][0]["code"], "employer_requirements_incomplete")
+        self.assertEqual(stale["blocking_issues"][0]["code"], "document_requirements_unknown")
 
         loaded = load_application_requirements(json.dumps(historical))
         refreshed = self.decide([], [], application_requirements=loaded)
