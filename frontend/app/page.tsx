@@ -12,7 +12,7 @@ import { createClient, Session } from "@supabase/supabase-js";
 import {
   ApplicationRequirements, ApplicationRequirementsCorrectionDraft, ApplicationRequirementsResponse,
   DocumentFormat, LimitConstraint, LimitScope, LimitUnit, RequirementValue, SubmissionLimit,
-  createCorrectionDraft, documentChoiceLabel, formatDocumentFormat, formatRequirementLabel, formatSubmissionLimit,
+  createCorrectionDraft, documentChoiceDraft, documentChoiceLabel, formatDocumentFormat, formatRequirementLabel, formatSubmissionLimit,
   getRequirementsStatusLabel, requiredGeneratedDocumentTypes, requirementsHasUnknown, requirementsNeedConfirmation, unresolvedRequirementLabels,
 } from "./applicationRequirements";
 import { adjacentEvidenceGuidance, ApplicationDecision, decisionLabel } from "./applicationDecision";
@@ -148,6 +148,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
   const [requirementsLoadState, setRequirementsLoadState] = useState<"idle" | "loading" | "success" | "error">("idle");
   const [requirementsSaveState, setRequirementsSaveState] = useState<"idle" | "saving" | "error">("idle");
   const [requirementsSavedMessage, setRequirementsSavedMessage] = useState("");
+  const [pendingChoices, setPendingChoices] = useState<Partial<Record<"cover_letter" | "selection_criteria", boolean>>>({});
   const [requirementsEditDraft, setRequirementsEditDraft] = useState<ApplicationRequirementsCorrectionDraft | null>(null);
   const [requirementsError, setRequirementsError] = useState("");
   const [applicationDecision, setApplicationDecision] = useState<ApplicationDecision | null>(null);
@@ -791,6 +792,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
         return;
       }
       setApplicationRequirements(result.requirements);
+      setPendingChoices({});
       setApplicationDecision(null);
       setRequirementsLoadState("success");
     } catch {
@@ -950,6 +952,10 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
 
   async function toggleDocumentGeneration(documentType: "cover_letter" | "selection_criteria", enabled: boolean) {
     if (!applicationRequirements) return;
+    if (needsDocumentChoices && applicationRequirements.documents[documentType].requirement === "unknown") {
+      setPendingChoices(current => ({ ...current, [documentType]: enabled }));
+      return;
+    }
     const draft = createCorrectionDraft(applicationRequirements);
     draft.documents[documentType] = {
       ...draft.documents[documentType],
@@ -1635,7 +1641,15 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
   }
   const requiredPackTypes = requiredGeneratedDocumentTypes(applicationRequirements);
   const generationWorkflowBusy = generationWorkflowIsBusy(generationPhase, busy, decisionBusy);
-  const estimatedCreditCost = packCreditCost(applicationRequirements);
+  const needsDocumentChoices = applicationRequirements && requirementsHasUnknown(applicationRequirements)
+    && applicationDecision?.blocking_issues.some(issue => issue.code === "document_requirements_unknown");
+  const choiceDraft = needsDocumentChoices && applicationRequirements
+    ? documentChoiceDraft(applicationRequirements, pendingChoices) : null;
+  const confirmChoices = choiceDraft && (
+    <button type="button" disabled={requirementsSaveState === "saving" || generationWorkflowBusy}
+      onClick={() => void saveApplicationRequirementsCorrections(choiceDraft)}>Confirm document choices</button>
+  );
+  const estimatedCreditCost = packCreditCost(choiceDraft ?? applicationRequirements);
   const currentCreditStatus = packCredits && !packCredits.unlimited && packCredits.balance !== null
     ? creditStatus(packCredits.balance, estimatedCreditCost, betaSupportContact)
     : null;
@@ -1895,7 +1909,8 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   <p className="requirementsStatusHelp">Resume and Cover Letter are included by default. Selection Criteria is off unless you choose it.</p>
                   {requirementsSavedMessage && <p className="saveStatus" data-state="saved" role="status">{requirementsSavedMessage}</p>}
                   {requirementsHasUnknown(applicationRequirements) && <div className="unknownRequirementNotice"><strong>⚠ We’re not sure what documents this employer wants.</strong><p>Review requirements and decide:</p><ul>{unresolvedRequirementLabels(applicationRequirements).map((label) => <li key={label}>{label}</li>)}</ul></div>}
-                  <div className="documentChoices">{(["resume", "cover_letter", "selection_criteria"] as const).map((name) => { const document = applicationRequirements.documents[name]; const title = name === "resume" ? "Resume" : name === "cover_letter" ? "Cover Letter" : "Selection Criteria"; const selectedForGeneration = name === "resume" || document.requirement === "required"; return <article className="documentChoice" key={name}>{name === "resume" ? <span aria-hidden="true">✓</span> : <input aria-label={`Generate ${title}`} type="checkbox" checked={selectedForGeneration} disabled={requirementsSaveState === "saving"} onChange={(event) => void toggleDocumentGeneration(name, event.target.checked)} />}<div><strong>{title}</strong><small>{name === "resume" ? "Always included" : selectedForGeneration ? "Will be generated" : "Click to include"}</small>{name === "selection_criteria" && document.format === "embedded_in_cover_letter" && <small>Addressed inside the Cover Letter</small>}</div></article>; })}</div>
+                  <div className="documentChoices">{(["resume", "cover_letter", "selection_criteria"] as const).map((name) => { const document = applicationRequirements.documents[name]; const title = name === "resume" ? "Resume" : name === "cover_letter" ? "Cover Letter" : "Selection Criteria"; const selectedForGeneration = name === "resume" || (choiceDraft?.documents[name] ?? document).requirement === "required"; return <article className="documentChoice" key={name}>{name === "resume" ? <span aria-hidden="true">✓</span> : <input aria-label={`Generate ${title}`} type="checkbox" checked={selectedForGeneration} disabled={requirementsSaveState === "saving"} onChange={(event) => void toggleDocumentGeneration(name, event.target.checked)} />}<div><strong>{title}</strong><small>{name === "resume" ? "Always included" : selectedForGeneration ? "Will be generated" : "Click to include"}</small>{name === "selection_criteria" && document.format === "embedded_in_cover_letter" && <small>Addressed inside the Cover Letter</small>}</div></article>; })}</div>
+                  {confirmChoices}
                   <details className="requirementsSource documentDetails" open={requirementsHasUnknown(applicationRequirements) || isEditingRequirements}>
                     <summary>Document details</summary>
                     <details className="advancedFormatOptions" open={isEditingRequirements}>
@@ -1938,6 +1953,12 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   {!applicationDecisionCurrent && <div className="requirementsWarnings"><strong>Based on changed job details</strong><p>Run the check again before relying on this diagnosis.</p></div>}
                   {applicationDecision.diagnosed_at && <p className="helper">Last checked: {new Date(applicationDecision.diagnosed_at).toLocaleString()}</p>}
                   {applicationDecision.blocking_issues.length > 0 && <div className="requirementsWarnings"><strong>Things to review</strong><ul>{applicationDecision.blocking_issues.map((issue) => <li key={issue.criteria_id}>{issue.message}</li>)}</ul></div>}
+                  {choiceDraft && <div className="confirmCard">
+                    <p>Selected documents: {(["resume", "cover_letter", "selection_criteria"] as const)
+                      .filter(name => choiceDraft.documents[name].requirement === "required")
+                      .map(name => ({ resume: "Resume", cover_letter: "Cover Letter", selection_criteria: "Selection Criteria" })[name]).join(", ")}. Change your selection in Documents for this application.</p>
+                    {confirmChoices}
+                  </div>}
                   <div className="requirementsGrid">{applicationDecision.requirements.map((item) => { const guidance = adjacentEvidenceGuidance(item); return <article key={item.criteria_id}><strong>{item.requirement_text}</strong><dl><div><dt>Importance</dt><dd>{decisionLabel(item.importance)}</dd></div><div><dt>Evidence</dt><dd>{item.evidence_classification ? decisionLabel(item.evidence_classification) : "Unsupported — no candidate conclusion"}</dd></div><div><dt>Risk</dt><dd>{decisionLabel(item.risk)}</dd></div><div><dt>Action</dt><dd>{decisionLabel(item.recommended_action)}</dd></div></dl>{guidance && <p className="helper">{guidance}</p>}</article>; })}</div>
                   {applicationDecision.questions.filter((question) => question.material).map((question) => <div className="confirmCard" key={question.question_id}><div><strong>Material confirmation</strong><p>{question.prompt}</p>{question.answer !== null && <small>Recorded as {question.answer ? "Yes" : "No"} · user confirmed</small>}</div><div className="selectedActions"><button type="button" onClick={() => answerDecisionQuestion(question.question_id, true)} disabled={generationWorkflowBusy}>Yes</button><button type="button" className="secondary" onClick={() => answerDecisionQuestion(question.question_id, false)} disabled={generationWorkflowBusy}>No</button></div></div>)}
                   <button type="button" className="secondary" onClick={diagnoseApplication} disabled={generationWorkflowBusy}>{decisionBusy ? "Checking…" : "Run diagnosis again"}</button>

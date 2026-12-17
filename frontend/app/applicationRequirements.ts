@@ -131,3 +131,23 @@ export function createCorrectionDraft(requirements: ApplicationRequirements): Ap
     additional_documents: [...requirements.additional_documents],
   };
 }
+
+export function documentChoiceDraft(
+  requirements: ApplicationRequirements,
+  choices: Partial<Record<keyof ApplicationRequirements["documents"], boolean>>,
+): ApplicationRequirementsCorrectionDraft {
+  const draft = createCorrectionDraft(requirements);
+  for (const name of ["resume", "cover_letter", "selection_criteria"] as const) {
+    const doc = draft.documents[name];
+    if (doc.requirement === "unknown") {
+      const included = name === "resume" || choices[name] === true;
+      doc.requirement = included ? "required" : "not_required";
+      doc.format = included ? "standalone" : "not_applicable";
+      doc.basis = "user_confirmed";
+    } else if (doc.format === "unknown" && ["required", "optional"].includes(doc.requirement)) {
+      doc.format = "standalone";
+      doc.basis = "user_confirmed";
+    }
+  }
+  return draft;
+}

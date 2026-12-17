@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, update
 from sqlmodel import Session, delete, select
 from .ai import AIServiceError, EVIDENCE_MATCH_PROMPT_VERSION, EvidenceMatchCompletenessError, EvidenceMatchDiagnosticError, build_evidence_pack, configured_evidence_match_contract, evidence_error_detail, evidence_match_max_tokens, evidence_match_run_telemetry, generate_draft, generate_selection_criteria_bundle, match_evidence_batch, provider_response_telemetry, reconcile_resume_structure_findings, repair_cover_letter, repair_selection_criteria_bundle, repair_tailored_resume, reset_evidence_match_run_telemetry, review_application_pack, review_cover_letter, review_selection_criteria_batch, review_tailored_resume, safe_evidence_log
-from .application_requirements import confirm_application_requirements, correct_application_requirements, load_application_requirements, material_requirements_unknown, parse_application_requirements, requirements_source_changed, validate_application_requirements
+from .application_requirements import apply_document_defaults, confirm_application_requirements, correct_application_requirements, load_application_requirements, material_requirements_unknown, parse_application_requirements, requirements_source_changed, validate_application_requirements
 from .application_decision import build_application_decision, decision_inputs, decision_is_current, validate_application_decision
 from .ats_verification import verify_resume_artifact, verify_document_export
 from .applicant_profile import applicant_profile_prompt, confirmed_availability_wording, availability_issues, polish_availability
@@ -495,6 +495,8 @@ def add_resume_quality_status(review: dict, content: str, plan: dict) -> dict:
 
 def rebuild_source_aware_models(application: JobApplication, sources: list[JobSource]) -> None:
     requirements, model = build_source_aware_models(application, sources)
+    previous = load_application_requirements(application.application_requirements_json, application.selection_criteria)
+    apply_document_defaults(requirements, previous)
     errors = validate_application_requirements(requirements) + validate_job_model(model)
     if errors:
         raise HTTPException(400, errors[0])
@@ -1498,11 +1500,13 @@ def create_application(
     values["job_model_json"] = serialise_job_model(
         values["job_description"], values.get("selection_criteria"), values["position_title"], values["company"]
     )
-    requirements = parse_application_requirements("\n".join(filter(None, (values["job_description"], values.get("selection_criteria")))))
-    for name in ("resume", "cover_letter"):
-        requirements["documents"][name].update(requirement="required", format="standalone", basis="product_default")
-    requirements["documents"]["selection_criteria"].update(requirement="not_required", format="not_applicable", basis="product_default")
-    requirements["review_status"] = "user_overridden"
+    source_text = "\n".join(filter(None, (values["job_description"], values.get("selection_criteria"))))
+    discovered = build_job_sources(source_text, values.get("job_url"), discoveries)
+    requirements = parse_application_requirements(source_text)
+    needs_sources = any(item["source_type"] in {"job_description_attachment", "application_instruction_attachment"}
+                        for item in discovered) or bool(requirements["documents"]["selection_criteria"]["criteria_references"])
+    if not needs_sources:
+        apply_document_defaults(requirements)
     values["application_requirements_json"] = json.dumps(requirements, ensure_ascii=False)
     master_resume = session.exec(select_for_user(Resume, user_id).order_by(Resume.updated_at.desc())).first()
     if master_resume:
@@ -1512,10 +1516,9 @@ def create_application(
         )
     application = JobApplication.model_validate(values)
     application.user_id = user_id
-    session.add(application); session.commit(); session.refresh(application)
-    source_text = "\n".join(filter(None, (application.job_description, application.selection_criteria)))
-    sources = [JobSource(application_id=application.id, user_id=user_id, **source) for source in build_job_sources(source_text, application.job_url, discoveries)]
-    if any(source.source_type in {"job_description_attachment", "application_instruction_attachment"} and source.extraction_status != "extracted" for source in sources):
+    session.add(application); session.flush()
+    sources = [JobSource(application_id=application.id, user_id=user_id, **source) for source in discovered]
+    if needs_sources:
         rebuild_source_aware_models(application, sources)
     session.add_all(sources)
     session.commit(); session.refresh(application)
@@ -1917,21 +1920,32 @@ def update_application(
         application.job_description,
         application.selection_criteria,
     ):
-        application.application_requirements_json = json.dumps(parse_application_requirements(
-            "\n".join(filter(None, (application.job_description, application.selection_criteria)))
-        ), ensure_ascii=False)
-        primary = session.exec(
-            select_for_user(JobSource, user_id).where(
-                JobSource.application_id == application.id,
-                JobSource.source_type == "primary_advertisement",
-            )
-        ).first()
+        source_text = "\n".join(filter(None, (application.job_description, application.selection_criteria)))
+        sources = list(session.exec(select_for_user(JobSource, user_id).where(
+            JobSource.application_id == application.id,
+        )).all())
+        primary = next((item for item in sources if item.source_type == "primary_advertisement"), None)
         if primary:
-            source_text = "\n".join(filter(None, (application.job_description, application.selection_criteria)))
             primary.extracted_text = source_text
             primary.content_sha256 = sha256(source_text.encode()).hexdigest()
             primary.updated_at = utc_now()
             session.add(primary)
+        for item in build_job_sources(source_text, application.job_url):
+            if any(source.source_type == item["source_type"] for source in sources):
+                continue
+            if primary:
+                item["discovered_from_source_id"] = primary.source_id
+            source = JobSource(application_id=application.id, user_id=user_id, **item)
+            session.add(source)
+            sources.append(source)
+            if source.source_type == "primary_advertisement":
+                primary = source
+        requirements = parse_application_requirements(source_text)
+        if any(item.source_type in {"job_description_attachment", "application_instruction_attachment"} for item in sources) or requirements["documents"]["selection_criteria"]["criteria_references"]:
+            rebuild_source_aware_models(application, sources)
+        else:
+            previous = load_application_requirements(application.application_requirements_json, old_selection_criteria)
+            application.application_requirements_json = json.dumps(apply_document_defaults(requirements, previous), ensure_ascii=False)
     application.updated_at = utc_now()
     session.add(application)
     session.commit()

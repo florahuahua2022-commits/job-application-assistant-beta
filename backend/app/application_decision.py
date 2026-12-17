@@ -83,12 +83,19 @@ def build_application_decision(
     requirements = []
     questions = []
     blocking_issues = []
-    materially_incomplete = application_requirements.get("completeness") == "incomplete" or material_requirements_unknown(application_requirements)
-    if materially_incomplete:
+    missing_sources = application_requirements.get("completeness") == "incomplete"
+    materially_incomplete = missing_sources or material_requirements_unknown(application_requirements)
+    if missing_sources:
         blocking_issues.append({
             "criteria_id": "",
             "code": "employer_requirements_incomplete",
             "message": "Employer requirements are incomplete. Acquire or upload the referenced JDF or application instructions, then confirm the complete requirements before generating documents.",
+        })
+    elif materially_incomplete:
+        blocking_issues.append({
+            "criteria_id": "",
+            "code": "document_requirements_unknown",
+            "message": "The advertisement does not clearly specify which application documents are required. Confirm your document choices below before generating.",
         })
 
     for criterion in job_model.get("criteria") or []:
