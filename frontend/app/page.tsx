@@ -16,7 +16,7 @@ import {
   getRequirementsStatusLabel, requiredGeneratedDocumentTypes, requirementsHasUnknown, requirementsNeedConfirmation, unresolvedRequirementLabels,
 } from "./applicationRequirements";
 import { adjacentEvidenceGuidance, ApplicationDecision, decisionLabel } from "./applicationDecision";
-import { AtsResult, PackReviewResult, ReleaseChecklist, canGenerate, releaseCanProceed } from "./releaseWorkflow";
+import { AtsResult, PackReviewResult, ReleaseChecklist, canGenerate } from "./releaseWorkflow";
 import { ActivationState, activationIntent, activationTransition } from "./authActivation";
 import { experienceDetailWarning, normaliseApplicationText, optionalBackupState, parsedSelectionCriteria, preservedOrganisation, releaseFailureState, resumeEditorVersion, shouldExpireSession, uploadFailureState, withBusyReset } from "./betaOperations";
 import { activeApplications, archivedApplications } from "./applicationArchive";
@@ -174,10 +174,10 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
   const saveContextRef = useRef(saveContext);
   saveContextRef.current = saveContext;
 
-  const [documentActionError, setDocumentActionError] = useState<{ target: number | "checks" | "pack"; message: string } | null>(null);
+  const [documentActionError, setDocumentActionError] = useState<{ target: number | "checks" | "pack" | "link"; message: string } | null>(null);
   const actionSequence = useRef(0);
 
-  function beginDocumentAction(target: number | "checks" | "pack") {
+  function beginDocumentAction(target: number | "checks" | "pack" | "link") {
     const request = ++actionSequence.current;
     setDocumentActionError(null);
     return (message: string) => {
@@ -187,7 +187,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
     };
   }
 
-  function actionAlert(target: number | "checks" | "pack") {
+  function actionAlert(target: number | "checks" | "pack" | "link") {
     return documentActionError?.target === target
       ? <p className="requirementsError" role="alert">{documentActionError.message}</p>
       : null;
@@ -1393,77 +1393,41 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
     setApplicationDecisionCurrent(true);
   }
 
-  async function reviewAndApply() {
-    if (!selectedApplication) return;
-    const application = applications.find((item) => item.id === selectedApplication);
-    if (!application?.job_url?.trim()) {
-      const message = "Add the application link under Edit saved job details before opening the employer page.";
-      setNotice(message);
-      window.alert(message);
-      return;
-    }
-    const currentRelease = await loadReleaseChecklist();
-    if (!releaseCanProceed(currentRelease)) {
-      const message = "Complete every blocking item in the Release Checklist before opening the employer page.";
-      setNotice(message);
-      window.alert(message);
-      return;
-    }
-    let requiredConfirmations: string[] = [];
-    let confirmedCriteria: string[] = [];
-    try {
-      const plan = JSON.parse(application.selection_plan_json || "{}");
-      requiredConfirmations = (plan.items || []).filter((item: SelectionPlanItem) => item.evidence_status === "transferable" || item.evidence_status === "weak").map((item: SelectionPlanItem) => item.criteria_id);
-      confirmedCriteria = JSON.parse(application.selection_confirmations_json || "[]");
-    } catch { requiredConfirmations = []; confirmedCriteria = []; }
-    if (requiredConfirmations.some((criteriaId) => !confirmedCriteria.includes(criteriaId))) {
-      const message = "Review and confirm every Transferable or Weak Selection Criterion before continuing.";
-      setNotice(message);
-      window.alert(message);
-      return;
-    }
-    const response = await authenticatedFetch(`${api}/applications/${selectedApplication}/prepare-submission?format=${submissionFormat}&template=${exportTemplate}`, { method: "POST" });
-    const result = await response.json();
-    if (!response.ok) return setNotice(result.detail || "Add the job application link before continuing.");
-    const statusResponse = await authenticatedFetch(`${api}/applications/${selectedApplication}/status`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "ready_to_apply" }),
-    });
-    if (statusResponse.ok) {
-      const updated = await statusResponse.json();
-      setApplications((current) => current.map((item) => item.id === updated.id ? updated : item));
-    }
-    setNotice("Application moved to Ready. Complete it in any browser, then return and click Mark as Applied.");
-    window.open(result.job_url, "_blank", "noopener,noreferrer");
+  function openJobApplication() {
+    const jobUrl = applications.find((item) => item.id === selectedApplication)?.job_url?.trim();
+    if (jobUrl) window.open(jobUrl, "_blank", "noopener,noreferrer");
   }
 
   async function copyApplicationLink() {
-    const application = applications.find((item) => item.id === selectedApplication);
-    if (!application?.job_url?.trim()) {
-      const message = "Add the application link under Edit saved job details first.";
-      setNotice(message);
-      window.alert(message);
-      return;
+    if (!jobApplicationUrl) return;
+    const reportError = beginDocumentAction("link");
+    try {
+      await navigator.clipboard.writeText(jobApplicationUrl);
+      setNotice("Application link copied. Open it in Chrome or any browser you prefer.");
+    } catch {
+      reportError("We couldn't copy the application link. Please try again.");
     }
-    await navigator.clipboard.writeText(application.job_url);
-    setNotice("Application link copied. Open it in Chrome or any browser you prefer.");
   }
 
   async function markApplied() {
     if (!selectedApplication) return;
+    const reportError = beginDocumentAction("pack");
     const application = applications.find((item) => item.id === selectedApplication);
-    const response = await authenticatedFetch(`${api}/applications/${selectedApplication}/submission`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ submission_reference: application?.submission_reference || null }),
-    });
-    const result = await response.json();
-    if (!response.ok) return setNotice(result.detail || "Could not record the submitted application.");
-    setApplications((current) => current.map((application) => application.id === result.id ? result : application));
-    setNotice(result.submission_reference
-      ? `Application marked as Applied. Confirmation: ${result.submission_reference}`
-      : "Application marked as Applied and the submission date was recorded.");
+    try {
+      const response = await authenticatedFetch(`${api}/applications/${selectedApplication}/submission`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ submission_reference: application?.submission_reference || null }),
+      });
+      if (!response.ok) return reportError("We couldn't mark this application as applied. Please check the application details and try again.");
+      const result = await response.json();
+      setApplications((current) => current.map((application) => application.id === result.id ? result : application));
+      setNotice(result.submission_reference
+        ? `Application marked as Applied. Confirmation: ${result.submission_reference}`
+        : "Application marked as Applied and the submission date was recorded.");
+    } catch {
+      reportError("We couldn't mark this application as applied. Please check your connection and try again.");
+    }
   }
 
   async function updateApplicationStatus(application: Application, status: string) {
@@ -1658,6 +1622,13 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
     ? `Generate ${requiredPackTypes.map((type) => labels[type]).join(requiredPackTypes.length > 1 ? ", " : "")}`.replace(/, ([^,]+)$/, " & $1")
     : "Generate Resume & Cover Letter";
   const packReady = requiredPackTypes.length > 0 && requiredPackTypes.every((type) => latestDocuments[type] && latestDocuments[type].quality_state !== "outdated");
+  const hasRequiredDocuments = requiredPackTypes.length > 0 && requiredPackTypes.every((type) => latestDocuments[type]);
+  const jobApplicationUrl = (() => {
+    try {
+      const value = new URL(selected?.job_url?.trim() || "");
+      return value.protocol === "http:" || value.protocol === "https:" ? value.toString() : "";
+    } catch { return ""; }
+  })();
   const active = activeApplications(applications);
   const archived = archivedApplications(applications);
   const statusCounts = useMemo(() => Object.fromEntries(applicationStatuses.map((status) => [status, activeApplications(applications).filter((application) => application.status === status).length])), [applications]);
@@ -1849,7 +1820,7 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
           </aside>
           <div className="reviewArea">
             {selected ? <>
-              <div className="selectedJob"><div><strong>{selected.position_title}</strong><small>{selected.company}{selected.submitted_at ? ` · Applied ${new Date(selected.submitted_at).toLocaleDateString()}` : ""}{selected.submission_reference ? ` · Confirmation ${selected.submission_reference}` : ""}</small></div><div className="selectedActions">{selected.status !== "draft" && <button className="secondary" type="button" onClick={() => updateApplicationArchive(selected, selected.archived_at ? "restore" : "archive")}>{selected.archived_at ? "Restore" : "Archive"}</button>}{selected.archived_at && <button className="secondary dangerButton" type="button" onClick={() => permanentlyDeleteApplication(selected)}>Delete permanently</button>}<button className="secondary" type="button" onClick={copyApplicationLink}>Copy Application Link</button></div></div>
+              <div className="selectedJob"><div><strong>{selected.position_title}</strong><small>{selected.company}{selected.submitted_at ? ` · Applied ${new Date(selected.submitted_at).toLocaleDateString()}` : ""}{selected.submission_reference ? ` · Confirmation ${selected.submission_reference}` : ""}</small></div><div className="selectedActions">{selected.status !== "draft" && <button className="secondary" type="button" onClick={() => updateApplicationArchive(selected, selected.archived_at ? "restore" : "archive")}>{selected.archived_at ? "Restore" : "Archive"}</button>}{selected.archived_at && <button className="secondary dangerButton" type="button" onClick={() => permanentlyDeleteApplication(selected)}>Delete permanently</button>}{jobApplicationUrl && <button className="secondary" type="button" onClick={copyApplicationLink}>Copy Application Link</button>}</div>{actionAlert("link")}</div>
               <details className="jobEditPanel applicationEditOptions" key={`options-${selected.id}`}>
                 <summary>Edit job or resume details</summary>
                 <details className="jobEditPanel" key={`edit-${selected.id}`}>
@@ -1878,10 +1849,10 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   </form>
                 </details>
               </details>
-              <p className="helper"><strong>Steps:</strong> Add Job → Choose Documents → Generate → Review &amp; Edit → Check Application → Download &amp; Apply.</p>
+              <p className="helper"><strong>Steps:</strong> Add Job → Choose Documents → Generate → Review &amp; Edit → Download.</p>
               {resumeUpdateAvailable && <button type="button" onClick={() => saveApplicationResume(true)}>Update to latest Master Resume</button>}
               <div className={confirmedApplication === selected.id ? "confirmCard confirmed" : "confirmCard"}>
-                <div><strong>Check application details</strong><p>Applicant name for every document: {profile ? `${profile.first_name} ${profile.last_name}` : "No saved profile"}<br />Position: {selected.position_title}<br />Organisation: {selected.company}<br />Phone: {profile?.phone || "No saved profile"}<br />Email: {profile?.email || "No saved profile"}<br />Work rights: {profile?.work_rights.replaceAll("_", " ") || "Not confirmed"}<br />Availability: {({not_specified: "Do not state in documents", immediate: "Available immediately", two_weeks: "Two weeks’ notice", one_month: "One month’s notice", negotiable: "Start date negotiable"} as Record<string, string>)[profile?.availability_notice || "not_specified"]}</p>
+                <div><strong>Applicant and job details</strong><p>Applicant name for every document: {profile ? `${profile.first_name} ${profile.last_name}` : "No saved profile"}<br />Position: {selected.position_title}<br />Organisation: {selected.company}<br />Phone: {profile?.phone || "No saved profile"}<br />Email: {profile?.email || "No saved profile"}<br />Work rights: {profile?.work_rights.replaceAll("_", " ") || "Not confirmed"}<br />Availability: {({not_specified: "Do not state in documents", immediate: "Available immediately", two_weeks: "Two weeks’ notice", one_month: "One month’s notice", negotiable: "Start date negotiable"} as Record<string, string>)[profile?.availability_notice || "not_specified"]}</p>
                   <details className="quickProfileEdit"><summary>Edit applicant details, availability, position &amp; organisation</summary>
                     {profile && <form onSubmit={saveApplicationProfileDetails} className="compactForm">
                       <label className="full">Full name<input name="full_name" defaultValue={`${profile.first_name} ${profile.last_name}`} required /></label>
@@ -1895,7 +1866,6 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   </details>
                   <p className="helper">This updates your Applicant Profile and applies to all applications.</p>
                 </div>
-                <button type="button" disabled={!profile || !selected.company.trim() || !selected.position_title.trim() || confirmedApplication === selected.id} onClick={confirmReleaseDetails}>{confirmedApplication === selected.id ? "Details confirmed ✓" : "Confirm these details"}</button>
               </div>
               <section className={`requirementsCard ${applicationRequirements && requirementsHasUnknown(applicationRequirements) ? "needs_confirmation" : applicationRequirements?.review_status || "loading"}`} aria-live="polite">
                 <div className="requirementsHeading">
@@ -1970,8 +1940,6 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   <div className="requirementsHeading"><div><strong>Check application</strong><small>Checks accuracy, consistency and Resume compatibility before you apply.</small></div><span className="requirementsStatus">{releaseChecklist.ready ? "Ready to apply" : documents.some((document) => { try { return ["pending", "provider_failed"].includes(JSON.parse(document.reviewer_json || "{}").status); } catch { return false; } }) ? "Needs attention" : releaseChecklist.checks.final_check.ready ? "Documents reviewed" : "Draft"}</span></div>
                   <ul className="releaseChecks">
                     <li data-ready={releaseChecklist.checks.documents.ready}>Required documents {releaseChecklist.checks.documents.ready ? "present" : "missing"}</li>
-                    <li data-ready={releaseChecklist.checks.details_confirmation.ready}>Applicant, job and contact details {releaseChecklist.checks.details_confirmation.ready ? "confirmed" : "need confirmation"}</li>
-                    <li data-ready={releaseChecklist.checks.selection_confirmations.ready}>Selection Criteria confirmations {releaseChecklist.checks.selection_confirmations.ready ? "complete" : "incomplete"}</li>
                     <li data-ready={releaseChecklist.checks.final_check.ready}>Content check {releaseChecklist.checks.final_check.ready ? "passed" : "not started"}</li>
                     <li data-ready={releaseChecklist.checks.pack_review.ready}>Consistency check {releaseChecklist.checks.pack_review.ready ? (packReviewResult?.skipped ? `not required — ${packReviewResult.skip_reason}` : "passed") : "not started"}</li>
                     <li data-ready={releaseChecklist.checks.ats.ready}>Resume compatibility · {submissionFormat.toUpperCase()} · {exportTemplate}: {releaseChecklist.checks.ats.ready ? "passed" : "not started"}</li>
@@ -1980,14 +1948,12 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                   <details className="requirementsSource"><summary>View check details</summary><p className="helper">Checks run in order: document content, pack consistency, then Resume compatibility.</p><div className="selectedActions"><button type="button" className="secondary" onClick={runFinalCheck} disabled={finalCheckState === "checking"}>{finalCheckState === "checking" ? "Checking…" : "Run content check"}</button><button type="button" className="secondary" onClick={runPackReview} disabled={!releaseChecklist.checks.final_check.ready || releaseBusy !== "idle"}>{releaseBusy === "pack" ? "Reviewing…" : "Run consistency check"}</button><button type="button" className="secondary" onClick={runAtsVerification} disabled={!releaseChecklist.checks.pack_review.ready || releaseBusy !== "idle"}>{releaseBusy === "ats" ? "Verifying…" : "Check Resume compatibility"}</button></div></details>
                   {packReviewResult?.results && <ReviewFindings findings={packReviewResult.results.flatMap(result => result.issues.map(issue => ({ ...issue, document_type: result.document_type })))} />}
                   {atsResult && !atsResult.ready && atsResult.checks.some(item => item.blocking && item.state !== "pass") && <div className="requirementsError"><strong>ATS blockers</strong><ul>{atsResult.checks.filter((item) => item.blocking && item.state !== "pass").map((item) => <li key={item.code}>{item.message}</li>)}</ul></div>}
-                  {releaseChecklist.warnings.length > 0 && <details className="requirementsWarnings"><summary>Advisory warnings ({releaseChecklist.warnings.length})</summary><ul>{releaseChecklist.warnings.map((warning, index) => <li key={`${warning.code}-${index}`}>{warning.message}</li>)}</ul></details>}
                 </section>}
                 {actionAlert("checks")}
-                {activeReviewer && <section className="reviewerResult"><strong>{draftSaveState !== "saved" ? `${labels[activeType]} awaits a check after edits are saved` : ["pending", "provider_failed"].includes(activeReviewer.status) || (activeReviewer.status === "fail" && !(activeReviewer.results || []).some(row => row.issues?.length)) ? `${labels[activeType]} check incomplete` : groupReviewFindings(activeReviewFindings).error.length ? `${labels[activeType]} needs corrections` : groupReviewFindings(activeReviewFindings).warning.length ? `${labels[activeType]} needs verification` : `${labels[activeType]} review complete`}</strong>{(activeReviewer.factual_status || activeReviewer.quality_status) && <p>Factual check: <b>{activeReviewer.factual_status || "pending"}</b> · Writing quality: <b>{activeReviewer.quality_status || "pending"}</b></p>}{["pending", "provider_failed"].includes(activeReviewer.status) && <p>The draft is saved. Retry its automatic review before continuing.</p>}<ReviewFindings findings={activeReviewFindings} /></section>}
-                {activeType === "selection_criteria" && selectionPlan.length > 0 && <div className="criteriaReviewPanel"><div><strong>Selection Criteria evidence check</strong><p className="helper">Strong is ready for normal review. Transferable and Weak responses require your explicit confirmation.</p></div>{selectionPlan.map((item) => { const review = reviewerByCriteria[item.criteria_id]; const needsConfirmation = item.evidence_status !== "strong"; return <article className={`criterionReviewCard ${item.evidence_status}`} key={item.criteria_id}><div className="criterionReviewHeading"><span className="criterionStatus">{item.evidence_status === "strong" ? "Strong" : item.evidence_status === "transferable" ? "Transferable" : "Weak"}</span><span className={review?.status === "pass" ? "reviewStatus pass" : "reviewStatus fail"}>{review?.status === "pass" ? "Reviewer passed" : "Needs review"}</span></div><strong>{item.criteria_text}</strong><small>Target: {item.allocated_word_limit} words · {item.match_type} match · {item.coverage} coverage</small><div className="criterionSources"><small>Evidence sources</small>{item.matched_evidence.length ? <ul>{item.matched_evidence.map((evidenceId) => <li key={evidenceId}><code>{evidenceId}</code> {ckbById[evidenceId]?.source_section || "Uploaded Master CV"}</li>)}</ul> : <p>No direct evidence matched. Check this response carefully.</p>}</div>{review?.issues?.length > 0 && <ul className="criterionIssues">{review.issues.map((issue: { type: string; description: string }) => <li key={issue.type}>{issue.description}</li>)}</ul>}{needsConfirmation && <label className="criterionConfirmation"><input type="checkbox" checked={confirmedSelectionCriteria.includes(item.criteria_id)} onChange={(event) => setCriterionConfirmation(item.criteria_id, event.target.checked)} /> I reviewed this {item.evidence_status} response and confirm it is truthful.</label>}</article>; })}</div>}
+                {activeReviewer && <section className="reviewerResult"><strong>{draftSaveState !== "saved" ? `${labels[activeType]} awaits a check after edits are saved` : ["pending", "provider_failed"].includes(activeReviewer.status) || (activeReviewer.status === "fail" && !(activeReviewer.results || []).some(row => row.issues?.length)) ? `${labels[activeType]} check incomplete` : groupReviewFindings(activeReviewFindings).error.length ? `${labels[activeType]} needs corrections` : groupReviewFindings(activeReviewFindings).warning.length ? `${labels[activeType]} needs verification` : `${labels[activeType]} review complete`}</strong>{["pending", "provider_failed"].includes(activeReviewer.status) && <p>The draft is saved. Retry its automatic review.</p>}<ReviewFindings findings={activeReviewFindings} /></section>}
                 <nav className="tabs">{requiredPackTypes.map((type) => <button key={type} className={activeType === type ? "activeTab" : "tab"} onClick={() => setActiveType(type)} disabled={!latestDocuments[type]}>{labels[type]}{latestDocuments[type] ? " ✓" : ""}</button>)}</nav>
                 <div className="templatePicker"><div><strong>Selected Resume submission artifact</strong><small>Changing format or style requires ATS verification for the new artifact.</small></div><select aria-label="Submission format" value={submissionFormat} onChange={(event) => { const value = event.target.value as "docx" | "pdf"; setSubmissionFormat(value); setAtsResult(null); void loadReleaseChecklist(selectedApplication, value, exportTemplate); }}><option value="docx">DOCX</option><option value="pdf">PDF</option></select><select aria-label="Export style" value={exportTemplate} onChange={(event) => { const value = event.target.value as "classic" | "modern" | "traditional" | "career_modern"; setExportTemplate(value); setAtsResult(null); void loadReleaseChecklist(selectedApplication, submissionFormat, value); }}><option value="classic">Classic — Calibri</option><option value="modern">Modern — Arial</option><option value="traditional">Traditional — Georgia</option><option value="career_modern">Career Modern — Arial</option></select></div>
-                {activeDocument && <div className="editor">{activeDocument.quality_state === "outdated" && <p className="requirementsWarnings"><strong>Generated from an outdated Master Resume — regenerate before applying</strong></p>}<p className="helper"><strong>Latest generated:</strong> {new Date(activeDocument.created_at).toLocaleString()} · Document #{activeDocument.id}</p>{activeEvidence.length > 0 && <details className="evidenceTrace"><summary>View evidence and check details</summary><ul>{activeEvidence.map((item) => <li key={item.id}><code>{item.id}</code> {item.label}</li>)}</ul></details>}<textarea aria-label={labels[activeType]} value={draftText} onChange={(event) => { setDraftText(event.target.value); setDraftSaveState("dirty"); }} rows={24} /><div className="saveStatus" data-state={draftSaveState}>{draftSaveState === "dirty" ? "Unsaved changes" : draftSaveState === "saving" ? "Saving…" : draftSaveState === "error" ? "Save failed — try again" : "All changes saved ✓"}</div><div className="editorActions"><button className="secondary" onClick={() => navigator.clipboard.writeText(draftText)}>Copy</button><button className={`saveEdits ${draftSaveState}`} onClick={saveDraft} disabled={draftSaveState === "saving" || draftSaveState === "saved"}>{draftSaveState === "saving" ? "Saving…" : draftSaveState === "saved" ? "Saved ✓" : "Save edits"}</button>{(!activeReviewer || activeReviewer.status === "provider_failed" || activeReviewer.status === "pending" || activeReviewer.status === "fail") && draftSaveState === "saved" && <button type="button" onClick={reviewEditedDocument} disabled={documentReviewState === "reviewing"}>{documentReviewState === "reviewing" ? "Reviewing…" : activeReviewer?.status === "provider_failed" ? `Retry ${labels[activeType]} review` : activeReviewer?.status === "fail" ? "Re-run document review" : "Review edited document"}</button>}<button className="secondary" onClick={() => downloadDocument("docx")}>Draft DOCX</button><button className="secondary" onClick={() => downloadDocument("pdf")}>Draft PDF</button><button className="secondary" onClick={downloadTrace}>Audit trace</button>{packReady && <><button className="secondary" onClick={() => downloadPack("docx")}>Draft pack DOCX</button><button className="secondary" onClick={() => downloadPack("pdf")}>Draft pack PDF</button><button onClick={reviewAndApply} disabled={!releaseChecklist?.ready} title={!releaseChecklist?.ready ? "Check your application before applying." : ""}>Download &amp; Apply</button><button className="secondary" onClick={markApplied} disabled={selected.status !== "ready_to_apply"}>{selected.status === "applied" ? "Applied ✓" : "Mark as Applied"}</button></>}</div>{actionAlert(activeDocument.id)}{actionAlert("pack")}{qualityResult && <section className="qualityResult"><strong>{qualityResult.ready ? "Application content checks complete" : "Application checks need attention"}</strong><ReviewFindings findings={qualityResult.issues} />{!qualityResult.issues.length && <p>{qualityResult.ready ? "No issues found." : "Checks are incomplete. Retry the application checks."}</p>}</section>}</div>}
+                {activeDocument && <div className="editor">{activeDocument.quality_state === "outdated" && <p className="requirementsWarnings"><strong>Generated from an outdated Master Resume — regenerate before applying</strong></p>}<p className="helper"><strong>Latest generated:</strong> {new Date(activeDocument.created_at).toLocaleString()}</p><textarea aria-label={labels[activeType]} value={draftText} onChange={(event) => { setDraftText(event.target.value); setDraftSaveState("dirty"); }} rows={24} /><div className="saveStatus" data-state={draftSaveState}>{draftSaveState === "dirty" ? "Unsaved changes" : draftSaveState === "saving" ? "Saving…" : draftSaveState === "error" ? "Save failed — try again" : "All changes saved ✓"}</div><div className="editorActions"><button className="secondary" onClick={() => navigator.clipboard.writeText(draftText)}>Copy</button><button className={`saveEdits ${draftSaveState}`} onClick={saveDraft} disabled={draftSaveState === "saving" || draftSaveState === "saved"}>{draftSaveState === "saving" ? "Saving…" : draftSaveState === "saved" ? "Saved ✓" : "Save edits"}</button>{(!activeReviewer || activeReviewer.status === "provider_failed" || activeReviewer.status === "pending" || activeReviewer.status === "fail") && draftSaveState === "saved" && <button type="button" onClick={reviewEditedDocument} disabled={documentReviewState === "reviewing"}>{documentReviewState === "reviewing" ? "Reviewing…" : activeReviewer?.status === "provider_failed" ? `Retry ${labels[activeType]} review` : activeReviewer?.status === "fail" ? "Re-run document review" : "Review edited document"}</button>}<button className="secondary" onClick={() => downloadDocument("docx")}>Download Word</button><button className="secondary" onClick={() => downloadDocument("pdf")}>Download PDF</button>{hasRequiredDocuments && <><button className="secondary" onClick={() => downloadPack("docx")}>Download all (Word)</button><button className="secondary" onClick={() => downloadPack("pdf")}>Download all (PDF)</button></>}{jobApplicationUrl && <button type="button" onClick={openJobApplication}>Open job application</button>}<button className="secondary" onClick={markApplied} disabled={selected.status === "applied"}>{selected.status === "applied" ? "Applied ✓" : "Mark as applied"}</button></div>{actionAlert(activeDocument.id)}{actionAlert("pack")}{qualityResult && <section className="qualityResult"><strong>{qualityResult.ready ? "Application content checks complete" : "Application checks need attention"}</strong><ReviewFindings findings={qualityResult.issues} />{!qualityResult.issues.length && <p>{qualityResult.ready ? "No issues found." : "Checks are incomplete. Retry the application checks."}</p>}</section>}</div>}
               </> : <div className="emptyState"><strong>Your required application documents will appear here.</strong><p>A standalone Selection Criteria document is created only when the confirmed employer requirements request one.</p></div>}
               <details className="jobEditPanel documentHistory" onToggle={async (event) => {
                 if (event.currentTarget.open) {
@@ -1999,8 +1965,8 @@ export function Workspace({ applicationsPage = false }: { applicationsPage?: boo
                 {documentHistory.map((document) => <details key={document.id}>
                   <summary>{labels[document.document_type]} · Version {document.id} · {({outdated: "Based on older materials", pending: "Needs checking", needs_improvement: "Needs improvement", usable: "Checks passed"} as Record<string, string>)[document.quality_state || "pending"]}</summary>
                   <pre style={{whiteSpace: "pre-wrap"}}>{document.content}</pre>
-                  <button type="button" onClick={() => downloadDocument("docx", document)}>Download draft DOCX</button>
-                  <button type="button" onClick={() => downloadDocument("pdf", document)}>Download draft PDF</button>
+                  <button type="button" onClick={() => downloadDocument("docx", document)}>Download Word</button>
+                  <button type="button" onClick={() => downloadDocument("pdf", document)}>Download PDF</button>
                   {actionAlert(document.id)}
                 </details>)}
               </details>
