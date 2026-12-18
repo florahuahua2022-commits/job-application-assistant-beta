@@ -48,10 +48,40 @@ test("unresolved document requirements expose the format correction path", () =>
   assert.match(documentCard, /<details className="requirementsSource documentDetails" open=\{requirementsHasUnknown\(applicationRequirements\) \|\| isEditingRequirements\}>/);
 });
 
-test("pending document review is displayed as incomplete and cannot enable apply", () => {
+test("document downloads and application actions are independent from review readiness", () => {
   assert.match(page, /\["pending", "provider_failed"\]\.includes\(activeReviewer\.status\).*check incomplete/);
-  assert.match(page, /disabled=\{!releaseChecklist\?\.ready\}[^>]*>Download &amp; Apply/);
+  assert.match(page, />Download Word<\/button>/);
+  assert.match(page, />Download PDF<\/button>/);
+  assert.match(page, />Download all \(Word\)<\/button>/);
+  assert.match(page, />Download all \(PDF\)<\/button>/);
+  assert.match(page, /const packReady = requiredPackTypes\.length > 0 && requiredPackTypes\.every\(\(type\) => latestDocuments\[type\] && latestDocuments\[type\]\.quality_state !== "outdated"\)/);
+  assert.match(page, /const hasRequiredDocuments = requiredPackTypes\.length > 0 && requiredPackTypes\.every\(\(type\) => latestDocuments\[type\]\)/);
+  assert.match(page, /\{hasRequiredDocuments && <>/);
+  assert.doesNotMatch(page, /Download &amp; Apply/);
+  assert.doesNotMatch(page, /prepare-submission/);
+  assert.match(page, />Open job application<\/button>/);
+  assert.match(page, /\{jobApplicationUrl && <button className="secondary" type="button" onClick=\{copyApplicationLink\}>Copy Application Link<\/button>\}/);
+  assert.doesNotMatch(page, /window\.alert/);
+  assert.match(page, /onClick=\{markApplied\}[^>]*>\{selected\.status === "applied" \? "Applied ✓" : "Mark as applied"\}/);
   assert.doesNotMatch(page, /activeReviewer\.status === "pending"[^\n]{0,200}review complete/);
+});
+
+test("updated copy and review wording stays user-facing", () => {
+  assert.match(page, /<strong>Applicant and job details<\/strong>/);
+  assert.match(page, /Retry its automatic review\.<\/p>/);
+  assert.doesNotMatch(page, /Retry its automatic review before continuing/);
+});
+
+test("internal review and confirmation details are not rendered", () => {
+  for (const hidden of [
+    "Advisory suggestions", "Advisory warnings", "Factual check", "Writing quality",
+    "View evidence and check details", "Audit trace", "Document #", "Selection Criteria evidence check",
+    "Confirm these details", "Details confirmed ✓", "Applicant details need confirmation",
+    "Selection Criteria confirmations incomplete",
+  ]) assert.doesNotMatch(page, new RegExp(hidden.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.doesNotMatch(page, /criterionConfirmation|criterionStatus/);
+  assert.match(page, /<ReviewFindings findings=\{activeReviewFindings\} \/>/);
+  assert.match(page, />Confirm document choices<\/button>/);
 });
 
 test("pack feedback is outside the loaded requirements fragment and immediately follows Generate", () => {

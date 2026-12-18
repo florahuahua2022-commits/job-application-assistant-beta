@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-test("review findings keep factual errors visible and Dayforce advice collapsed once", async ({ page }) => {
+test("review findings keep factual errors visible while advisory and status details stay hidden", async ({ page }) => {
   const advice = { type: "generation_under_utilized", severity: "advisory", blocks_release: false,
     description: "Dayforce is repeated in Technical Skills and Work Experience.", category: "consistency" };
   const error = { type: "unsupported_claim", severity: "critical", blocks_release: true,
@@ -16,17 +16,14 @@ test("review findings keep factual errors visible and Dayforce advice collapsed 
   ] }] };
   await showReview(page, review);
   await expect(page.getByRole("region", { name: "Error findings" }).getByRole("listitem").filter({ hasText: error.description })).toHaveCount(1);
-  const suggestions = page.locator("details.reviewAdvisory");
-  await expect(suggestions).toHaveCount(1);
-  await expect(suggestions).not.toHaveAttribute("open", "");
-  await expect(suggestions.getByRole("listitem").filter({ hasText: advice.description })).toBeHidden();
-  await suggestions.locator("summary").click();
-  await expect(suggestions.getByRole("listitem").filter({ hasText: advice.description })).toBeVisible();
+  await expect(page.locator("details.reviewAdvisory")).toHaveCount(0);
+  await expect(page.getByText(advice.description, { exact: true })).toHaveCount(0);
   await expect(page.getByText("No issue with content.", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Generation needs review", { exact: true })).toHaveCount(0);
-  await expect.soft(page.getByText("Factual check:", { exact: false })).toContainText("Writing quality:");
+  await expect(page.getByText("Factual check:", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("Writing quality:", { exact: false })).toHaveCount(0);
   await expect.soft(page.getByRole("region", { name: "Error findings" })).toContainText("Verify before continuing");
-  await expect.soft(page.getByText("Source detail needs assessment", { exact: true })).toBeVisible();
+  await expect(page.getByText("Source detail needs assessment", { exact: true })).toHaveCount(0);
 });
 
 async function showReview(page: Page, review: unknown) {
@@ -50,7 +47,7 @@ async function showReview(page: Page, review: unknown) {
 }
 
 
-test("missing source context stays blocking with pending status lines", async ({ page }) => {
+test("missing source context stays blocking while internal status lines stay hidden", async ({ page }) => {
   const description = "Source context unavailable — cannot re-verify";
   await showReview(page, { status: "fail", factual_status: "pending", quality_status: "pending", results: [
     { criteria_id: "tailored_resume", status: "fail", issues: [
@@ -60,9 +57,8 @@ test("missing source context stays blocking with pending status lines", async ({
   const error = page.getByRole("region", { name: "Error findings" });
   await expect(error).toContainText(description);
   await expect(error).toContainText("Verify before continuing");
-  const statuses = page.getByText("Factual check:", { exact: false });
-  await expect(statuses).toHaveText(/Factual check:\s*pending.*Writing quality:\s*pending/);
-  await expect(statuses).not.toContainText("pass");
+  await expect(page.getByText("Factual check:", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("Writing quality:", { exact: false })).toHaveCount(0);
   await expect(error).toHaveCount(1);
   await expect(page.getByText("Tailored CV needs corrections", { exact: true })).toBeVisible();
 });
